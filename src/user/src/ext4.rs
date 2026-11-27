@@ -1002,11 +1002,22 @@ impl<B: BlockWrite> Ext4<B> {
         let blocks_512 = total_fs_blocks
             .checked_mul(sectors_per_block)
             .ok_or(Error::Unsupported)?;
-        self.write_bytes(addr + 4, &inode.size.to_le_bytes())?;
-        self.write_bytes(addr + 28, &blocks_512.to_le_bytes())?;
-        self.write_bytes(addr + 40, &inode.extents)?;
-        self.write_bytes(addr + 108, &0u32.to_le_bytes())?;
-        Ok(())
+        // Mount accepts power-of-two inode sizes >= 128 and block-aligned
+        // tables, so the first 112 bytes fit in one sector. Check explicitly
+        // before changing anything. Preserve all fields outside this update.
+        let mut raw = [0u8; 112];
+        if addr % SECTOR as u64 + raw.len() as u64 > SECTOR as u64 {
+            return Err(Error::Corrupt);
+        }
+        self.read_bytes(addr, &mut raw)?;
+        put_le32(&mut raw, 4, inode.size);
+        put_le32(&mut raw, 28, blocks_512);
+        raw[40..100].copy_from_slice(&inode.extents);
+        put_le32(&mut raw, 108, 0);
+        // write_bytes reuses the sector just read and invalidates its cache on
+        // write failure. One sector command publishes size/blocks/extents together;
+        // this is not a guarantee against torn writes or power-loss corruption.
+        self.write_bytes(addr, &raw)
     }
 
     fn free_inode(&mut self, id: u32) -> Result<(), Error> {
@@ -1643,6 +1654,68 @@ mod tests {
         }
     }
 
+    fn check_inode_flush(bytes: &[u8]) {
+        let mut fs = Ext4::mount(CountedImage {
+            image: Image(bytes.to_vec()),
+            writes: 0,
+            fail_at: None,
+        })
+        .unwrap();
+        // Cover every slot alignment for 128/256/512-byte inodes. This private
+        // image may contain synthetic inode bytes; never hand it to e2fsck.
+        for id in fs.first_ino..fs.first_ino + 8 {
+            let addr = fs.inode_addr(id).unwrap() as usize;
+            let sector = addr / SECTOR;
+            let start = addr % SECTOR;
+            let mut before = [0u8; SECTOR];
+            for (i, b) in before.iter_mut().enumerate() {
+                *b = (i * 37 + id as usize) as u8;
+            }
+            fs.device.image.0[sector * SECTOR..(sector + 1) * SECTOR].copy_from_slice(&before);
+            fs.cached_sector = None;
+            fs.device.writes = 0;
+            let inode = Inode {
+                id,
+                kind: 0x8000,
+                size: 0x12345678,
+                extents: [0x5a; 60],
+            };
+            let mut expected = before;
+            put_le32(&mut expected, start + 4, inode.size);
+            put_le32(&mut expected, start + 28, 7 * fs.block_size / SECTOR as u32);
+            expected[start + 40..start + 100].copy_from_slice(&inode.extents);
+            put_le32(&mut expected, start + 108, 0);
+            fs.flush_inode(&inode, 7).unwrap();
+            assert_eq!(fs.device.writes, 1);
+            assert_eq!(
+                &fs.device.image.0[sector * SECTOR..(sector + 1) * SECTOR],
+                &expected
+            );
+
+            // An unsuccessful publication must not leave modified cached bytes
+            // available to later reads. The injected device rejects before IO.
+            fs.device.writes = 0;
+            fs.device.fail_at = Some(1);
+            let changed = Inode { size: 9, ..inode };
+            assert_eq!(fs.flush_inode(&changed, 1), Err(Error::Io));
+            assert_eq!(fs.cached_sector, None);
+            assert_eq!(
+                &fs.device.image.0[sector * SECTOR..(sector + 1) * SECTOR],
+                &expected
+            );
+            fs.device.fail_at = None;
+            fs.device.writes = 0;
+            fs.flush_inode(&changed, 1).unwrap();
+            assert_eq!(fs.device.writes, 1);
+            put_le32(&mut expected, start + 4, changed.size);
+            put_le32(&mut expected, start + 28, fs.block_size / SECTOR as u32);
+            assert_eq!(
+                &fs.device.image.0[sector * SECTOR..(sector + 1) * SECTOR],
+                &expected
+            );
+        }
+    }
+
     fn check_zeroing(bytes: &[u8]) {
         let mut fs = Ext4::mount(CountedImage {
             image: Image(bytes.to_vec()),
@@ -1731,7 +1804,12 @@ mod tests {
         let initial: Vec<u8> = (0..10_000).map(|i| (i % 239) as u8 + 1).collect();
         fs::write(files.join("etc/existing.bin"), &initial).unwrap();
 
-        for (block, inode) in [("1024", "128"), ("2048", "256"), ("4096", "256")] {
+        for (block, inode) in [
+            ("1024", "128"),
+            ("2048", "256"),
+            ("4096", "256"),
+            ("4096", "512"),
+        ] {
             let path = root.join(std::format!("rw-{block}-{inode}.img"));
             fs::File::create(&path)
                 .unwrap()
@@ -1757,6 +1835,7 @@ mod tests {
 
             let bytes = fs::read(&path).unwrap();
             check_zeroing(&bytes);
+            check_inode_flush(&bytes);
             check_write_profile(&bytes);
             let mut fs_img = Ext4::mount(Image(bytes)).unwrap();
 
@@ -1875,7 +1954,12 @@ mod tests {
             .unwrap()
             .set_len(8192)
             .unwrap();
-        for (block, inode) in [("1024", "128"), ("2048", "256"), ("4096", "256")] {
+        for (block, inode) in [
+            ("1024", "128"),
+            ("2048", "256"),
+            ("4096", "256"),
+            ("4096", "512"),
+        ] {
             let path = root.join("fs.img");
             fs::File::create(&path)
                 .unwrap()

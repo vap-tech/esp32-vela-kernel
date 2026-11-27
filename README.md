@@ -19,8 +19,11 @@ reached 2.2–2.3 MiB/s on Tab5. Detailed service/kernel timings are enabled
 by an explicit profiling request. Measurements and their limits are
 recorded in [the roadmap](docs/roadmap.md).
 New ext4 blocks are zeroed one 512-byte sector per write before publishing
-the extent. A 131084-byte shell redirection took 8.55 s on Tab5, down from
-24.21 s in the previous build. File writes still use single-sector SD commands.
+the extent. Inode size, block count and extents are updated in one sector write,
+preserving the other inode fields and neighboring inodes. For a 131084-byte
+shell redirection this reduced sector writes from 987 to 789 on Tab5.
+File writes still use single-sector SD commands. Timings and their variability
+are recorded in the roadmap.
 
 ## Build and run
 
