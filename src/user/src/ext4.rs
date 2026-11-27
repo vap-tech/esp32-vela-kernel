@@ -38,6 +38,24 @@ pub trait BlockRead {
 
 pub trait BlockWrite: BlockRead {
     fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR]) -> Result<(), Error>;
+
+    /// Whole-sector writes; simple devices may retain the single-sector fallback.
+    /// Callers must treat an error as potentially partially committed.
+    fn write_sectors(&mut self, sector: u32, data: &[u8]) -> Result<(), Error> {
+        let count = u32::try_from(data.len() / SECTOR).map_err(|_| Error::Io)?;
+        if data.is_empty()
+            || !data.len().is_multiple_of(SECTOR)
+            || sector
+                .checked_add(count)
+                .is_none_or(|end| end > self.sectors())
+        {
+            return Err(Error::Io);
+        }
+        for (i, chunk) in data.chunks_exact(SECTOR).enumerate() {
+            self.write_sector(sector + i as u32, chunk.try_into().unwrap())?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-call diagnostic wall times. Ordinary writes use no clock reads.
@@ -596,6 +614,16 @@ impl<B: BlockWrite> Ext4<B> {
         while !data.is_empty() {
             let sector = (offset / SECTOR as u64) as u32;
             let start = offset as usize % SECTOR;
+            if start == 0 && data.len() >= 2 * SECTOR {
+                let count = (data.len() / SECTOR).min(8) * SECTOR;
+                // Invalidate before IO: a failed multi-sector command can have
+                // committed a prefix. Never expose stale/optimistic cached data.
+                self.cached_sector = None;
+                self.device.write_sectors(sector, &data[..count])?;
+                data = &data[count..];
+                offset += count as u64;
+                continue;
+            }
             let count = data.len().min(SECTOR - start);
             if count < SECTOR {
                 if self.cached_sector != Some(sector) {
@@ -619,11 +647,16 @@ impl<B: BlockWrite> Ext4<B> {
     }
 
     fn zero_bytes(&mut self, mut offset: u64, mut len: usize) -> Result<(), Error> {
-        let zeros = [0u8; SECTOR];
+        let zeros = [0u8; 8 * SECTOR];
         while len > 0 {
-            // Finish the current sector before starting another. write_bytes
-            // preserves neighboring bytes in the partial first/last sectors.
-            let step = len.min(SECTOR - (offset % SECTOR as u64) as usize);
+            // Finish a partial head sector, then batch whole sectors. The
+            // zeroing remains before extent publication, including on errors.
+            let within = (offset % SECTOR as u64) as usize;
+            let step = len.min(if within == 0 {
+                zeros.len()
+            } else {
+                SECTOR - within
+            });
             self.write_bytes(offset, &zeros[..step])?;
             offset += step as u64;
             len -= step;
@@ -1633,6 +1666,7 @@ mod tests {
         image: Image,
         writes: usize,
         fail_at: Option<usize>,
+        batches: Vec<(u32, usize)>,
     }
 
     impl BlockRead for CountedImage {
@@ -1645,6 +1679,14 @@ mod tests {
     }
 
     impl BlockWrite for CountedImage {
+        fn write_sectors(&mut self, sector: u32, data: &[u8]) -> Result<(), Error> {
+            self.batches.push((sector, data.len() / SECTOR));
+            for (i, chunk) in data.chunks_exact(SECTOR).enumerate() {
+                self.write_sector(sector + i as u32, chunk.try_into().unwrap())?;
+            }
+            Ok(())
+        }
+
         fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR]) -> Result<(), Error> {
             self.writes += 1;
             if self.fail_at == Some(self.writes) {
@@ -1659,6 +1701,7 @@ mod tests {
             image: Image(bytes.to_vec()),
             writes: 0,
             fail_at: None,
+            batches: Vec::new(),
         })
         .unwrap();
         // Cover every slot alignment for 128/256/512-byte inodes. This private
@@ -1716,11 +1759,81 @@ mod tests {
         }
     }
 
+    fn check_batched_writes(bytes: &[u8]) {
+        let mut fs = Ext4::mount(CountedImage {
+            image: Image(bytes.to_vec()),
+            writes: 0,
+            fail_at: None,
+            batches: Vec::new(),
+        })
+        .unwrap();
+        let base = (fs.blocks - 16) as usize * fs.block_size as usize;
+        let range = base - SECTOR..base + 12 * SECTOR * 2;
+        for (start, len) in [
+            (0, 512),
+            (0, 4096),
+            (13, 10000),
+            (511, 9000),
+            (0, 8192),
+            (0, 4108),
+        ] {
+            fs.device.image.0[range.clone()].fill(0xa5);
+            fs.cached_sector = None;
+            let mut old = [0u8; 1];
+            fs.read_bytes((base + SECTOR) as u64, &mut old).unwrap();
+            fs.device.writes = 0;
+            fs.device.batches.clear();
+            let data: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
+            let mut expected = fs.device.image.0[range.clone()].to_vec();
+            expected[SECTOR + start..SECTOR + start + len].copy_from_slice(&data);
+            fs.write_bytes((base + start) as u64, &data).unwrap();
+            assert_eq!(fs.device.image.0[range.clone()], expected);
+            assert!(fs.device.batches.iter().all(|&(_, n)| (2..=8).contains(&n)));
+            if start == 0 && len == 8192 {
+                assert_eq!(
+                    fs.device.batches,
+                    [
+                        (base as u32 / SECTOR as u32, 8),
+                        (base as u32 / SECTOR as u32 + 8, 8)
+                    ]
+                );
+            }
+            fs.read_bytes((base + SECTOR) as u64, &mut old).unwrap();
+            assert_eq!(old[0], expected[2 * SECTOR]);
+        }
+        fs.device.image.0[range.clone()].fill(0xa5);
+        fs.cached_sector = None;
+        fs.device.writes = 0;
+        fs.device.batches.clear();
+        fs.device.fail_at = Some(2);
+        assert_eq!(fs.write_bytes(base as u64, &[0x5a; 8192]), Err(Error::Io));
+        assert_eq!(fs.cached_sector, None);
+        assert_eq!(fs.device.writes, 2);
+        assert_eq!(fs.device.batches.len(), 1); // no implicit retry after partial IO
+        assert_eq!(&fs.device.image.0[base..base + SECTOR], &[0x5a; SECTOR]);
+        assert!(
+            fs.device.image.0[base + SECTOR..range.end]
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
+
+        // Default single-sector fallback checks the whole range before writing.
+        let mut image = Image(std::vec![0xa5; 8 * SECTOR]);
+        for (sector, len) in [(7, 1024), (0, 513), (0, 0), (u32::MAX, 512)] {
+            assert_eq!(
+                image.write_sectors(sector, &std::vec![0; len]),
+                Err(Error::Io)
+            );
+            assert!(image.0.iter().all(|&b| b == 0xa5));
+        }
+    }
+
     fn check_zeroing(bytes: &[u8]) {
         let mut fs = Ext4::mount(CountedImage {
             image: Image(bytes.to_vec()),
             writes: 0,
             fail_at: None,
+            batches: Vec::new(),
         })
         .unwrap();
         let block = fs.blocks - 4;
@@ -1732,6 +1845,10 @@ mod tests {
         fs.cached_sector = None;
         fs.zero_block(block).unwrap();
         assert_eq!(fs.device.writes, block_len / SECTOR);
+        assert_eq!(
+            fs.device.batches,
+            [(block * fs.block_size / SECTOR as u32, block_len / SECTOR)]
+        );
         assert!(
             fs.device.image.0[base..base + block_len]
                 .iter()
@@ -1836,6 +1953,7 @@ mod tests {
             let bytes = fs::read(&path).unwrap();
             check_zeroing(&bytes);
             check_inode_flush(&bytes);
+            check_batched_writes(&bytes);
             check_write_profile(&bytes);
             let mut fs_img = Ext4::mount(Image(bytes)).unwrap();
 

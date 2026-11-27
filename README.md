@@ -24,8 +24,10 @@ preserving the other inode fields and neighboring inodes. Shell redirection
 assembles exact 64 KiB chunks in private PSRAM, with a 2 KiB fallback.
 For 131084 bytes, this reduced file RPCs from 66 to 3 and sector writes
 from 789 to 695 on Tab5 after the inode change.
-File writes still use single-sector SD commands. Timings and their variability
-are recorded in the roadmap.
+Aligned ext4 data and block zeroing now use native CMD25 batches of up to
+4 KiB through private DMA SRAM; metadata and partial sectors retain CMD24.
+The same redirection took 2.92 s on Tab5, compared with the preceding 6.41 s
+sample. Timings and their limits are recorded in the roadmap.
 
 ## Build and run
 
@@ -447,7 +449,7 @@ reading the `0x48xx_xxxx` bus alias), and renders the 80×22 ANSI console. Writi
 `echo off > /sys/display` stops scanout, disables backlight, releases the `InFlight`
 DMA hold, and returns the 2 MiB region to the 32 MiB pool.
 
-The local release snapshot of 2026-11-27 has a 254,876-byte SRAM payload
+The local release snapshot of 2026-11-27 has a 259,884-byte SRAM payload
 (including bundled service ELFs), a 1,728-byte SPM `.entry` and 41,328 bytes
 of kernel BSS. Build scripts report the sizes for each new image.
 

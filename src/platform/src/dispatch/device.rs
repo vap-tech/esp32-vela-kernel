@@ -128,7 +128,10 @@ impl Runtime {
         {
             return Err(Errno::Einval);
         }
-        let is_write = args.a2 != 0 && mode == syscall::SD_PARTITION_WRITE;
+        let is_write = matches!(
+            mode,
+            syscall::SD_PARTITION_WRITE | syscall::SD_PARTITION_WRITE_BATCH
+        );
         lifecycle::require_authority(
             &self.processes,
             current,
@@ -213,6 +216,35 @@ impl Runtime {
                 self.read_profile.sd_copy_ticks +=
                     unsafe { soc::timer::counter_16mhz() }.ok_or(Errno::Eio)? - completed;
             }
+            return Ok(0);
+        }
+        if mode == syscall::SD_PARTITION_WRITE_BATCH {
+            let bytes =
+                syscall::sd_partition_batch_bytes(args.a1, args.a4, count).ok_or(Errno::Einval)?;
+            if !self.readable(args.a2 as usize, bytes) {
+                return Err(Errno::Efault);
+            }
+            let memory = &self.processes.slot(current).memory;
+            let display = &mut self.display;
+            let mut copied = Ok(());
+            // KERNEL_LOCK keeps the complete validated mapping stable. Copy
+            // straight into private DMA SRAM, with no 4-KiB kernel stack array.
+            let result = unsafe {
+                soc::sdcard::write_sectors_dma_with(
+                    start + args.a1,
+                    args.a4 as usize,
+                    |buffer| {
+                        copied = copy_from_user(memory, args.a2 as usize, buffer);
+                        copied.is_ok()
+                    },
+                    &mut || display.tick(),
+                )
+            };
+            copied?; // A rejected copy never starts IO or invalidates the mount.
+            result.map_err(|_| {
+                self.sd_partition = None;
+                Errno::Eio
+            })?;
             return Ok(0);
         }
         if mode == syscall::SD_PARTITION_READ_BATCH {

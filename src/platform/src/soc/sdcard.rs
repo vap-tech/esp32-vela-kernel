@@ -1781,6 +1781,44 @@ pub unsafe fn write_sector(lba: u32, data: &[u8; SECTOR_BYTES]) -> Result<(), u3
     unsafe { write_sector_with(lba, data, &mut || {}) }
 }
 
+/// Prepare and commit a native partition write of 1..=8 sectors. DMA is always
+/// sourced from private SRAM. A failed fill aborts before any data-write command.
+/// Existing CMD25/auto-CMD12 completion, R1/CRC checks and bounded waits apply.
+///
+/// # Safety
+/// Exclusive HP0 SD/DMA ownership with IRQs masked, normally KERNEL_LOCK.
+/// Neither callback may re-enter this driver. `fill` must initialize every byte
+/// before returning true, and must not retain access to the DMA slice.
+pub unsafe fn write_sectors_dma_with(
+    lba: u32,
+    count: usize,
+    fill: impl FnOnce(&mut [u8]) -> bool,
+    service: &mut impl FnMut(),
+) -> Result<(), u32> {
+    unsafe {
+        if EXPORTED || !(1..=8).contains(&count) {
+            return Err(ERR_SD_WRITE);
+        }
+        if !STATE.ready {
+            let _ = ensure_initialized_with(service)?;
+        }
+        if lba
+            .checked_add(count as u32)
+            .is_none_or(|end| end > STATE.sectors)
+        {
+            return Err(ERR_SD_WRITE);
+        }
+        // DMA_BUF is private, uncached SRAM. KERNEL_LOCK prevents reuse and
+        // concurrent MMIO. No user pointer/reference reaches the controller.
+        let buffer = core::slice::from_raw_parts_mut(dma_buf_direct_ptr(), count * SECTOR_BYTES);
+        if !fill(buffer) {
+            return Err(ERR_SD_WRITE);
+        }
+        fence();
+        write_sectors(lba, count, service)
+    }
+}
+
 /// Write one 512-byte sector at `lba`, allowing a keepalive callback to run during waits.
 ///
 /// # Safety

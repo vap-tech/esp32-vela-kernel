@@ -297,6 +297,47 @@ pub const STATS_READ_PROFILE_BYTES: usize = 40;
 /// Reads ceil(a4/512) sectors but copies exactly a4 bytes. Requires SD READ.
 pub const SD_PARTITION_READ_BULK: u32 = 4;
 
+/// SD_PARTITION a3: write a4 sectors (1..=8) from readable a2,
+/// partition-relative a1. Requires SD WRITE. Kernel copies into private DMA SRAM.
+pub const SD_PARTITION_WRITE_BATCH: u32 = 5;
+pub const SD_PARTITION_BATCH_MAX_SECTORS: u32 = 8;
+
+/// Validate the whole partition-relative batch before copying or issuing IO.
+pub const fn sd_partition_batch_bytes(first: u32, sectors: u32, partition: u32) -> Option<usize> {
+    if sectors == 0 || sectors > SD_PARTITION_BATCH_MAX_SECTORS {
+        return None;
+    }
+    match first.checked_add(sectors) {
+        Some(end) if end <= partition => Some(sectors as usize * 512),
+        _ => None,
+    }
+}
+
 /// Opt-in timing bit in SD_PARTITION a3 (read modes only) or IPC_BULK_IO a4.
 /// Call counters remain cumulative; timing sums cover flagged operations.
 pub const IO_PROFILE: u32 = 1 << 31;
+
+#[cfg(test)]
+mod sd_batch_tests {
+    use super::*;
+    #[test]
+    fn partition_batches_reject_overflow_and_crossing_the_end() {
+        assert_eq!(sd_partition_batch_bytes(0, 8, 8), Some(4096));
+        assert_eq!(sd_partition_batch_bytes(7, 1, 8), Some(512));
+        for (first, count, size) in [
+            (0, 0, 8),
+            (0, 9, 16),
+            (1, 8, 8),
+            (8, 1, 8),
+            (0, 1, 0),
+            (u32::MAX, 1, u32::MAX),
+            (u32::MAX - 3, 8, u32::MAX),
+        ] {
+            assert_eq!(sd_partition_batch_bytes(first, count, size), None);
+        }
+        assert_eq!(
+            sd_partition_batch_bytes(u32::MAX - 8, 8, u32::MAX),
+            Some(4096)
+        );
+    }
+}

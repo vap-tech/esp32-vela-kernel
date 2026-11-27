@@ -104,6 +104,32 @@ impl BlockRead for Partition<'_> {
 }
 
 impl BlockWrite for Partition<'_> {
+    fn write_sectors(&mut self, sector: u32, data: &[u8]) -> Result<(), Error> {
+        if data.is_empty()
+            || !data.len().is_multiple_of(SECTOR)
+            || data.len() > abi::SD_PARTITION_BATCH_MAX_SECTORS as usize * SECTOR
+        {
+            return Err(Error::Io);
+        }
+        if self.timed(true, || {
+            sys::call6(
+                abi::SD_PARTITION,
+                self.handle,
+                sector,
+                data.as_ptr() as u32,
+                abi::SD_PARTITION_WRITE_BATCH,
+                (data.len() / SECTOR) as u32,
+                0,
+            )
+            .0
+        }) == 0
+        {
+            Ok(())
+        } else {
+            Err(Error::Io)
+        }
+    }
+
     fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR]) -> Result<(), Error> {
         if self.timed(true, || {
             sys::call(
