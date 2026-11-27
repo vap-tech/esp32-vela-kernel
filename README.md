@@ -20,8 +20,10 @@ by an explicit profiling request. Measurements and their limits are
 recorded in [the roadmap](docs/roadmap.md).
 New ext4 blocks are zeroed one 512-byte sector per write before publishing
 the extent. Inode size, block count and extents are updated in one sector write,
-preserving the other inode fields and neighboring inodes. For a 131084-byte
-shell redirection this reduced sector writes from 987 to 789 on Tab5.
+preserving the other inode fields and neighboring inodes. Shell redirection
+assembles exact 64 KiB chunks in private PSRAM, with a 2 KiB fallback.
+For 131084 bytes, this reduced file RPCs from 66 to 3 and sector writes
+from 789 to 695 on Tab5 after the inode change.
 File writes still use single-sector SD commands. Timings and their variability
 are recorded in the roadmap.
 

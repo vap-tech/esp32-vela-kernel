@@ -1,5 +1,6 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 
 use vela_abi::{
     fs::WriteTimings,
@@ -7,6 +8,7 @@ use vela_abi::{
 };
 use vela_user::{
     Buffer, TextBuf,
+    arena::Arena,
     file::{
         STATUS_NOENT, fs_load_arena, fs_mkdir, fs_unlink, fs_unmount, fs_write, fs_write_bulk,
         fs_write_bulk_profiled,
@@ -15,12 +17,15 @@ use vela_user::{
     term::EscapeFilter,
 };
 
+#[cfg(not(test))]
 vela_user::entry!(main);
 
 /// Bold green; the trailing space stays inside the colour so `vela:/$ ` is still a plain substring.
 const PROMPT: &[u8] = b"\x1b[1;32mvela:/$ \x1b[0m";
 
-/// Staging buffer for streaming `cmd > /path` output into bulk writes (kept out of stack).
+const REDIR_BYTES: usize = 64 * 1024;
+
+/// SRAM fallback under PSRAM pressure, never placed on the stack.
 static mut REDIR_BUF: [u8; 2048] = [0; 2048];
 
 #[derive(Clone, Copy)]
@@ -123,9 +128,52 @@ fn spawn_program(
     }
 }
 
+/// Assemble exact buffer-sized writes regardless of stream packet boundaries.
+/// Only EOF may flush a short tail; an empty stream still truncates the file.
+struct RedirectBuffer<'a> {
+    bytes: &'a mut [u8],
+    used: usize,
+    wrote_any: bool,
+}
+
+impl<'a> RedirectBuffer<'a> {
+    fn new(bytes: &'a mut [u8]) -> Self {
+        assert!(!bytes.is_empty());
+        Self {
+            bytes,
+            used: 0,
+            wrote_any: false,
+        }
+    }
+    fn push(&mut self, mut packet: &[u8], mut flush: impl FnMut(&[u8]) -> bool) -> bool {
+        while !packet.is_empty() {
+            let n = packet.len().min(self.bytes.len() - self.used);
+            self.bytes[self.used..self.used + n].copy_from_slice(&packet[..n]);
+            self.used += n;
+            packet = &packet[n..];
+            if self.used == self.bytes.len() {
+                if !flush(self.bytes) {
+                    return false;
+                }
+                self.wrote_any = true;
+                self.used = 0;
+            }
+        }
+        true
+    }
+    fn finish(&mut self, flush: impl FnOnce(&[u8]) -> bool) -> bool {
+        if self.used > 0 || !self.wrote_any {
+            flush(&self.bytes[..self.used])
+        } else {
+            true
+        }
+    }
+}
+
 #[derive(Default)]
 struct RedirectProfile {
     enabled: bool,
+    buffer_bytes: usize,
     file: WriteTimings,
     rpc_ticks: u64,
     receive_ticks: u64,
@@ -139,19 +187,23 @@ impl RedirectProfile {
         &mut self,
         vfs: u32,
         path: &[u8],
-        offset: u32,
+        offset: &mut u32,
         data: &[u8],
         response: &mut Buffer,
     ) -> bool {
+        let Some(end) = offset.checked_add(data.len() as u32) else {
+            sys::write(b"redirect: file too large\n");
+            return false;
+        };
         let at = if self.enabled {
             sys::monotonic_16m()
         } else {
             0
         };
         let result = if self.enabled {
-            fs_write_bulk_profiled(vfs, path, offset, data, response, &mut self.file)
+            fs_write_bulk_profiled(vfs, path, *offset, data, response, &mut self.file)
         } else {
-            fs_write_bulk(vfs, path, offset, data, response)
+            fs_write_bulk(vfs, path, *offset, data, response)
         };
         if self.enabled {
             self.rpc_ticks += sys::monotonic_16m() - at;
@@ -160,6 +212,7 @@ impl RedirectProfile {
         match result {
             Ok(n) if n == data.len() => {
                 self.bytes += n as u32;
+                *offset = end;
                 true
             }
             _ => {
@@ -179,6 +232,7 @@ impl RedirectProfile {
         if failed {
             sys::write(b"[write profile incomplete]\n");
         }
+        value(b"write buffer bytes ", self.buffer_bytes as u64);
         value(b"write bytes ", self.bytes as u64);
         value(b"write requests ", self.requests as u64);
         value(b"stream messages ", self.messages as u64);
@@ -209,13 +263,22 @@ fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8], profiled: bool) {
         ..RedirectProfile::default()
     };
     let started = if profiled { sys::monotonic_16m() } else { 0 };
-    // SAFETY: shell is single-threaded and never re-enters `drain_stream_to_file`.
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(REDIR_BUF) };
-    let mut used = 0usize;
+    let mut arena = Arena::new_psram(REDIR_BYTES).ok();
+    let buf = if let Some(arena) = arena.as_ref() {
+        // SAFETY: a private live allocation of at least REDIR_BYTES. Shell is
+        // single-threaded; only synchronous read-only bulk grants expose it.
+        // All grants end before the allocation is released below.
+        unsafe { core::slice::from_raw_parts_mut(arena.base() as *mut u8, REDIR_BYTES) }
+    } else {
+        sys::write(b"redirect: PSRAM unavailable, using 2 KiB buffer\n");
+        // SAFETY: single-threaded shell never re-enters this function.
+        unsafe { &mut *core::ptr::addr_of_mut!(REDIR_BUF) }
+    };
+    profile.buffer_bytes = buf.len();
+    let mut packed = RedirectBuffer::new(buf);
     let mut offset = 0u32;
     let mut response = Buffer::new();
     let mut write_failed = false;
-    let mut wrote_any = false;
     let mut chunk = [0u8; abi::IPC_BYTES];
 
     loop {
@@ -232,7 +295,12 @@ fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8], profiled: bool) {
         if profiled {
             profile.receive_ticks += sys::monotonic_16m() - recv_at;
         }
-        if (res as i32) <= 0 || res as usize > chunk.len() {
+        if res == 0 {
+            break;
+        }
+        if (res as i32) < 0 || res as usize > chunk.len() {
+            sys::write(b"redirect: stream read failed\n");
+            write_failed = true;
             break;
         }
         profile.messages += 1;
@@ -240,21 +308,20 @@ fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8], profiled: bool) {
         if write_failed {
             continue;
         }
-        if used + n > buf.len() {
-            if !profile.flush(vfs, path, offset, &buf[..used], &mut response) {
-                write_failed = true;
-                continue;
-            }
-            offset = offset.saturating_add(used as u32);
-            used = 0;
-            wrote_any = true;
-        }
-        buf[used..used + n].copy_from_slice(&chunk[..n]);
-        used += n;
+        write_failed = !packed.push(&chunk[..n], |data| {
+            profile.flush(vfs, path, &mut offset, data, &mut response)
+        });
     }
 
-    if !write_failed && (used > 0 || !wrote_any) {
-        write_failed = !profile.flush(vfs, path, offset, &buf[..used], &mut response);
+    if !write_failed {
+        write_failed =
+            !packed.finish(|data| profile.flush(vfs, path, &mut offset, data, &mut response));
+    }
+    // Drop the only mutable view before freeing memory. Every file RPC has
+    // already replied, so no service can retain a live delegated grant.
+    drop(packed);
+    if let Some(arena) = arena.as_mut() {
+        let _ = arena.release();
     }
     if profiled {
         profile.report(sys::monotonic_16m() - started, write_failed);
@@ -520,6 +587,7 @@ fn command(line: &Buffer, caps: Caps) {
     }
 }
 
+#[cfg(not(test))]
 fn main(
     vfs_handle: u32,
     _arg: u32,
@@ -581,5 +649,76 @@ fn main(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedirectBuffer;
+
+    #[test]
+    fn redirect_preserves_packets_and_flushes_exact_buffers() {
+        for capacity in [2048, 65536] {
+            for len in [
+                0usize, 1, 2047, 2048, 2049, 65535, 65536, 65537, 131072, 131084,
+            ] {
+                let input: Vec<u8> = (0..len).map(|i| (i * 37 + i / 251) as u8).collect();
+                for packet_len in [1, 95, 96] {
+                    let mut backing = vec![0xa5; capacity];
+                    let mut buffer = RedirectBuffer::new(&mut backing);
+                    let mut output = Vec::new();
+                    let mut sizes = Vec::new();
+                    let mut flush = |data: &[u8]| {
+                        sizes.push(data.len());
+                        output.extend_from_slice(data);
+                        true
+                    };
+                    // cat restarts 96-byte messages at every 64-KiB read.
+                    for read in input.chunks(65536) {
+                        for packet in read.chunks(packet_len) {
+                            assert!(buffer.push(packet, &mut flush));
+                        }
+                    }
+                    assert!(buffer.finish(&mut flush));
+                    assert_eq!(output, input);
+                    assert_eq!(sizes.len(), len.div_ceil(capacity).max(1));
+                    for size in &sizes[..sizes.len() - 1] {
+                        assert_eq!(*size, capacity);
+                    }
+                    assert_eq!(
+                        *sizes.last().unwrap(),
+                        if len == 0 {
+                            0
+                        } else {
+                            (len - 1) % capacity + 1
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn redirect_stops_on_full_or_tail_write_failure() {
+        let mut backing = [0; 2048];
+        let mut buffer = RedirectBuffer::new(&mut backing);
+        let mut calls = 0;
+        assert!(!buffer.push(&[0x5a; 8192], |data| {
+            assert_eq!(data, &[0x5a; 2048]);
+            calls += 1;
+            calls < 2
+        }));
+        assert_eq!(calls, 2);
+        let mut buffer = RedirectBuffer::new(&mut backing);
+        assert!(buffer.push(b"tail", |_| panic!("premature flush")));
+        assert!(!buffer.finish(|data| {
+            assert_eq!(data, b"tail");
+            false
+        }));
+        let mut buffer = RedirectBuffer::new(&mut backing);
+        assert!(!buffer.finish(|data| {
+            assert!(data.is_empty());
+            false
+        }));
     }
 }
