@@ -22,12 +22,14 @@ New ext4 blocks are zeroed one 512-byte sector per write before publishing
 the extent. Inode size, block count and extents are updated in one sector write,
 preserving the other inode fields and neighboring inodes. Shell redirection
 assembles exact 64 KiB chunks in private PSRAM, with a 2 KiB fallback.
-For 131084 bytes, this reduced file RPCs from 66 to 3 and sector writes
-from 789 to 695 on Tab5 after the inode change.
+For 131084 bytes, shell redirection uses 3 file RPCs instead of the earlier 66.
 Aligned ext4 data and block zeroing now use native CMD25 batches of up to
 4 KiB through private DMA SRAM; metadata and partial sectors retain CMD24.
-The same redirection took 2.92 s on Tab5, compared with the preceding 6.41 s
-sample. Timings and their limits are recorded in the roadmap.
+ext4fs stages writes in a separate 64 KiB PSRAM arena, with 4 KiB kernel
+copies and SD commands, and flushes the inode once per staged chunk.
+Free-block counter halves are also updated in one sector write.
+The current path wrote 632 sectors in 177 SD write calls and took 2.22 s on
+Tab5, compared with the preceding 2.92 s sample. Timings and their limits are recorded in the roadmap.
 
 ## Build and run
 
@@ -449,7 +451,7 @@ reading the `0x48xx_xxxx` bus alias), and renders the 80×22 ANSI console. Writi
 `echo off > /sys/display` stops scanout, disables backlight, releases the `InFlight`
 DMA hold, and returns the 2 MiB region to the 32 MiB pool.
 
-The local release snapshot of 2026-11-27 has a 259,884-byte SRAM payload
+The local release snapshot of 2026-11-27 has a 260,268-byte SRAM payload
 (including bundled service ELFs), a 1,728-byte SPM `.entry` and 41,328 bytes
 of kernel BSS. Build scripts report the sizes for each new image.
 

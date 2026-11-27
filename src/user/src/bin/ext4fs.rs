@@ -6,17 +6,22 @@ use core::cell::Cell;
 use vela_abi::{fs as fs_abi, syscall as abi};
 use vela_user::{
     Buffer,
+    arena::Arena,
     ext4::{BlockRead, BlockWrite, Directory, Error, Ext4, File, SECTOR, WriteProfile},
     sys,
 };
 
 vela_user::entry!(main);
 
-/// NOLOAD `.bss` staging buffer for bulk file IO, kept off the service stack.
-#[repr(C, align(64))]
-struct BulkChunk([u8; 4096]);
+// The default staging buffer lives in the service's private PSRAM image.
+// Larger write staging uses a separate aligned Arena, not a tiled ELF segment.
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
+const IO_CHUNK_BYTES: usize = 4096;
 
-static mut BULK_CHUNK: BulkChunk = BulkChunk([0; 4096]);
+#[repr(C, align(64))]
+struct BulkChunk([u8; IO_CHUNK_BYTES]);
+
+static mut BULK_CHUNK: BulkChunk = BulkChunk([0; IO_CHUNK_BYTES]);
 
 #[derive(Clone, Copy, Default)]
 struct IoTimes {
@@ -313,6 +318,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                     let file = &opened.as_ref().unwrap().1;
                     // SAFETY: single-threaded service, never re-entered.
                     let buf = unsafe { &mut (*core::ptr::addr_of_mut!(BULK_CHUNK)).0 };
+                    let buf = &mut buf[..IO_CHUNK_BYTES];
                     let mut written = 0usize;
                     let mut read_ticks = if profiled {
                         sys::monotonic_16m() - opened_at
@@ -438,26 +444,57 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                         fs.write_profiled(path, offset, &[], &mut phases)
                             .map_err(err_reply)?;
                     }
-                    // SAFETY: single-threaded service, never re-entered.
-                    let buf = unsafe { &mut (*core::ptr::addr_of_mut!(BULK_CHUNK)).0 };
-                    let mut done = 0usize;
-                    while done < total_len {
-                        let step = (total_len - done).min(buf.len());
-                        let copy_at = if diagnostic { sys::monotonic_16m() } else { 0 };
-                        let Ok(n) = sys::ipc_bulk_read(pending, done, &mut buf[..step]) else {
-                            return Err((fs_abi::STATUS_ERR, b"bulk read failed"));
+                    let mut arena = if total_len > IO_CHUNK_BYTES {
+                        Arena::new_psram(WRITE_CHUNK_BYTES).ok()
+                    } else {
+                        None
+                    };
+                    let result = (|| -> Result<usize, (u8, &'static [u8])> {
+                        let buf = if let Some(arena) = arena.as_ref() {
+                            // SAFETY: private live 64-KiB NAPOT allocation, one
+                            // mapping for all user-copy ranges. No re-entry.
+                            unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    arena.base() as *mut u8,
+                                    WRITE_CHUNK_BYTES,
+                                )
+                            }
+                        } else {
+                            // SAFETY: single-threaded service, never re-entered.
+                            unsafe { &mut (*core::ptr::addr_of_mut!(BULK_CHUNK)).0 }
                         };
-                        if diagnostic {
-                            copy_ticks += sys::monotonic_16m() - copy_at;
+                        let mut done = 0usize;
+                        while done < total_len {
+                            let step = (total_len - done).min(buf.len());
+                            for (i, chunk) in buf[..step].chunks_mut(IO_CHUNK_BYTES).enumerate() {
+                                let copy_at = if diagnostic { sys::monotonic_16m() } else { 0 };
+                                let Ok(n) =
+                                    sys::ipc_bulk_read(pending, done + i * IO_CHUNK_BYTES, chunk)
+                                else {
+                                    return Err((fs_abi::STATUS_ERR, b"bulk read failed"));
+                                };
+                                if diagnostic {
+                                    copy_ticks += sys::monotonic_16m() - copy_at;
+                                }
+                                if n != chunk.len() {
+                                    return Err((fs_abi::STATUS_ERR, b"short bulk read"));
+                                }
+                            }
+                            fs.write_profiled(path, offset, &buf[..step], &mut phases)
+                                .map_err(err_reply)?;
+                            done += step;
+                            offset = offset
+                                .checked_add(step as u32)
+                                .ok_or(err_reply(Error::Unsupported))?;
                         }
-                        if n != step {
-                            return Err((fs_abi::STATUS_ERR, b"short bulk read"));
-                        }
-                        fs.write_profiled(path, offset, &buf[..n], &mut phases)
-                            .map_err(err_reply)?;
-                        done += n;
-                        offset = offset.saturating_add(n as u32);
+                        Ok(done)
+                    })();
+                    // The closure's views and synchronous grants have ended.
+                    // Release on success and every copy/filesystem error path.
+                    if let Some(arena) = arena.as_mut() {
+                        let _ = arena.release();
                     }
+                    let done = result?;
                     response.push(fs_abi::STATUS_OK);
                     response.append(&(done as u32).to_le_bytes());
                     if diagnostic {

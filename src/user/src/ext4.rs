@@ -764,28 +764,31 @@ impl<B: BlockWrite> Ext4<B> {
     }
 
     fn adjust_sb_free_blocks(&mut self, delta: i64) -> Result<(), Error> {
-        let mut lo_buf = [0u8; 4];
-        self.read_bytes(1024 + 0x0c, &mut lo_buf)?;
-        let lo = u32::from_le_bytes(lo_buf);
-        let hi = if self.is_64bit {
-            let mut hi_buf = [0u8; 4];
-            self.read_bytes(1024 + 0x158, &mut hi_buf)?;
-            u32::from_le_bytes(hi_buf)
-        } else {
-            0
-        };
-        let cur = u64::from(lo) | (u64::from(hi) << 32);
+        // Both halves are inside the superblock's first sector. Preserve every
+        // other field, and publish the counter with one sector write.
+        let mut raw = [0u8; 0x15c];
+        let len = if self.is_64bit { raw.len() } else { 0x10 };
+        self.read_bytes(1024, &mut raw[..len])?;
+        let cur = u64::from(le32(&raw, 0x0c))
+            | if self.is_64bit {
+                u64::from(le32(&raw, 0x158)) << 32
+            } else {
+                0
+            };
         let next = if delta >= 0 {
             cur.checked_add(delta as u64).ok_or(Error::Corrupt)?
         } else {
             cur.checked_sub(delta.unsigned_abs())
                 .ok_or(Error::Corrupt)?
         };
-        self.write_bytes(1024 + 0x0c, &(next as u32).to_le_bytes())?;
-        if self.is_64bit {
-            self.write_bytes(1024 + 0x158, &((next >> 32) as u32).to_le_bytes())?;
+        if !self.is_64bit && next > u64::from(u32::MAX) {
+            return Err(Error::Corrupt);
         }
-        Ok(())
+        put_le32(&mut raw, 0x0c, next as u32);
+        if self.is_64bit {
+            put_le32(&mut raw, 0x158, (next >> 32) as u32);
+        }
+        self.write_bytes(1024, &raw[..len])
     }
 
     fn adjust_sb_free_inodes(&mut self, delta: i32) -> Result<(), Error> {
@@ -1759,6 +1762,80 @@ mod tests {
         }
     }
 
+    fn check_superblock_counter(bytes: &[u8]) {
+        let mut fs = Ext4::mount(CountedImage {
+            image: Image(bytes.to_vec()),
+            writes: 0,
+            fail_at: None,
+            batches: Vec::new(),
+        })
+        .unwrap();
+        for wide in [false, true] {
+            // Only this private counter-writer test overrides the mounted mode.
+            // The synthetic counts are never passed to e2fsck.
+            fs.is_64bit = wide;
+            let cases: &[(u64, i64, Option<u64>)] = if wide {
+                &[
+                    (42, -1, Some(41)),
+                    (42, 7, Some(49)),
+                    (0, -1, None),
+                    (u64::MAX, 1, None),
+                    (1 << 32, -1, Some(u32::MAX as u64)),
+                    (u32::MAX as u64, 1, Some(1 << 32)),
+                ]
+            } else {
+                &[
+                    (42, -1, Some(41)),
+                    (42, 7, Some(49)),
+                    (0, -1, None),
+                    (u32::MAX as u64, 1, None),
+                ]
+            };
+            for &(cur, delta, next) in cases {
+                let mut before = [0xa5; SECTOR];
+                put_le32(&mut before, 0x0c, cur as u32);
+                if wide {
+                    put_le32(&mut before, 0x158, (cur >> 32) as u32);
+                }
+                fs.device.image.0[1024..1024 + SECTOR].copy_from_slice(&before);
+                fs.cached_sector = None;
+                fs.device.writes = 0;
+                let result = fs.adjust_sb_free_blocks(delta);
+                let mut expected = before;
+                if let Some(next) = next {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(fs.device.writes, 1);
+                    put_le32(&mut expected, 0x0c, next as u32);
+                    if wide {
+                        put_le32(&mut expected, 0x158, (next >> 32) as u32);
+                    }
+                } else {
+                    assert_eq!(result, Err(Error::Corrupt));
+                    assert_eq!(fs.device.writes, 0);
+                }
+                assert_eq!(&fs.device.image.0[1024..1024 + SECTOR], &expected);
+            }
+            let mut before = [0xa5; SECTOR];
+            put_le32(&mut before, 0x0c, 42);
+            if wide {
+                put_le32(&mut before, 0x158, 0);
+            }
+            fs.device.image.0[1024..1024 + SECTOR].copy_from_slice(&before);
+            fs.cached_sector = None;
+            fs.device.writes = 0;
+            fs.device.fail_at = Some(1);
+            assert_eq!(fs.adjust_sb_free_blocks(-1), Err(Error::Io));
+            assert_eq!(fs.cached_sector, None);
+            assert_eq!(&fs.device.image.0[1024..1024 + SECTOR], &before);
+            fs.device.writes = 0;
+            fs.device.fail_at = None;
+            fs.adjust_sb_free_blocks(-1).unwrap();
+            assert_eq!(fs.device.writes, 1);
+            put_le32(&mut before, 0x0c, 41);
+            assert_eq!(&fs.device.image.0[1024..1024 + SECTOR], &before);
+        }
+    }
+
     fn check_batched_writes(bytes: &[u8]) {
         let mut fs = Ext4::mount(CountedImage {
             image: Image(bytes.to_vec()),
@@ -1954,6 +2031,7 @@ mod tests {
             check_zeroing(&bytes);
             check_inode_flush(&bytes);
             check_batched_writes(&bytes);
+            check_superblock_counter(&bytes);
             check_write_profile(&bytes);
             let mut fs_img = Ext4::mount(Image(bytes)).unwrap();
 
@@ -2001,6 +2079,23 @@ mod tests {
             // Also keep one newly created dir + file to verify e2fsck on persisted dirs.
             assert_eq!(fs_img.write(b"/tmp/keep.txt", 0, b"kept"), Ok(4));
 
+            // The service stages 64-KiB writes but still copies/DMA-transfers
+            // at most 4 KiB per syscall. Exercise its filesystem call sizes.
+            let bulk: Vec<u8> = (0..131084).map(|i| (i * 37 + i / 251) as u8).collect();
+            let mut offset = 0;
+            for chunk in bulk.chunks(65536) {
+                assert_eq!(
+                    fs_img.write(b"/etc/bulk.dat", offset, chunk),
+                    Ok(chunk.len())
+                );
+                offset += chunk.len() as u32;
+            }
+            assert_eq!(
+                fs_img.write(b"/etc/bulk-shrink.dat", 0, &bulk[..65536]),
+                Ok(65536)
+            );
+            assert_eq!(fs_img.write(b"/etc/bulk-shrink.dat", 0, b"x"), Ok(1));
+
             // Re-mount cleanly from written bytes and verify contents!
             let written_bytes = fs_img.device.0;
             fs::write(&path, &written_bytes).unwrap();
@@ -2024,6 +2119,12 @@ mod tests {
             let f3 = check.open(b"/etc/existing.bin").unwrap();
             let n3 = check.read(&f3, 0, &mut buf).unwrap();
             assert_eq!(&buf[..n3], b"short");
+
+            let f4 = check.open(b"/etc/bulk.dat").unwrap();
+            let mut read_back = std::vec![0; bulk.len()];
+            assert_eq!(check.read(&f4, 0, &mut read_back), Ok(bulk.len()));
+            assert_eq!(read_back, bulk);
+            assert_eq!(check.stat(b"/etc/bulk-shrink.dat"), Ok((1, false)));
 
             assert_eq!(check.stat(b"/empty.txt"), Ok((0, false)));
             assert_eq!(
