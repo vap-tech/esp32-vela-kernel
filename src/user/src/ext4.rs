@@ -595,9 +595,11 @@ impl<B: BlockWrite> Ext4<B> {
     }
 
     fn zero_bytes(&mut self, mut offset: u64, mut len: usize) -> Result<(), Error> {
-        let zeros = [0u8; 64];
+        let zeros = [0u8; SECTOR];
         while len > 0 {
-            let step = len.min(zeros.len());
+            // Finish the current sector before starting another. write_bytes
+            // preserves neighboring bytes in the partial first/last sectors.
+            let step = len.min(SECTOR - (offset % SECTOR as u64) as usize);
             self.write_bytes(offset, &zeros[..step])?;
             offset += step as u64;
             len -= step;
@@ -1537,6 +1539,96 @@ mod tests {
         }
     }
 
+    struct CountedImage {
+        image: Image,
+        writes: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl BlockRead for CountedImage {
+        fn sectors(&self) -> u32 {
+            self.image.sectors()
+        }
+        fn read_sector(&mut self, sector: u32, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+            self.image.read_sector(sector, out)
+        }
+    }
+
+    impl BlockWrite for CountedImage {
+        fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR]) -> Result<(), Error> {
+            self.writes += 1;
+            if self.fail_at == Some(self.writes) {
+                return Err(Error::Io);
+            }
+            self.image.write_sector(sector, data)
+        }
+    }
+
+    fn check_zeroing(bytes: &[u8]) {
+        let mut fs = Ext4::mount(CountedImage {
+            image: Image(bytes.to_vec()),
+            writes: 0,
+            fail_at: None,
+        })
+        .unwrap();
+        let block = fs.blocks - 4;
+        let base = block as usize * fs.block_size as usize;
+        let block_len = fs.block_size as usize;
+        // The clone is private to this test. Surround the zeroed range with
+        // nonzero sentinels and invalidate mount's sector cache after editing it.
+        fs.device.image.0[base - SECTOR..base + 2 * block_len].fill(0xa5);
+        fs.cached_sector = None;
+        fs.zero_block(block).unwrap();
+        assert_eq!(fs.device.writes, block_len / SECTOR);
+        assert!(
+            fs.device.image.0[base..base + block_len]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(
+            fs.device.image.0[base - SECTOR..base]
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
+        assert!(
+            fs.device.image.0[base + block_len..base + 2 * block_len]
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
+
+        for (start, len) in [(0, 0), (13, 1), (13, 700), (511, 2), (256, 256), (0, 512)] {
+            fs.device.image.0[base..base + 2 * block_len].fill(0xa5);
+            fs.cached_sector = None;
+            fs.device.writes = 0;
+            fs.zero_bytes((base + start) as u64, len).unwrap();
+            let expected = if len == 0 {
+                0
+            } else {
+                (start + len).div_ceil(SECTOR) - start / SECTOR
+            };
+            assert_eq!(fs.device.writes, expected);
+            assert!(
+                fs.device.image.0[base..base + start]
+                    .iter()
+                    .all(|&b| b == 0xa5)
+            );
+            assert!(
+                fs.device.image.0[base + start..base + start + len]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert!(
+                fs.device.image.0[base + start + len..base + 2 * block_len]
+                    .iter()
+                    .all(|&b| b == 0xa5)
+            );
+        }
+        fs.device.writes = 0;
+        fs.device.fail_at = Some(1);
+        assert_eq!(fs.zero_bytes(base as u64, SECTOR), Err(Error::Io));
+        assert_eq!(fs.cached_sector, None);
+    }
+
     #[test]
     fn writes_and_creates_files_passing_e2fsck() {
         // Run against real mkfs.ext4 + e2fsck when e2fsprogs is present on the host.
@@ -1585,6 +1677,7 @@ mod tests {
             assert!(mkfs.status.success(), "{:?}", mkfs);
 
             let bytes = fs::read(&path).unwrap();
+            check_zeroing(&bytes);
             let mut fs_img = Ext4::mount(Image(bytes)).unwrap();
 
             // 1. Create a new small file in root.
