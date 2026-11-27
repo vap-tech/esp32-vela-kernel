@@ -326,6 +326,7 @@ fn handle_write(
 }
 
 fn handle_write_bulk(
+    operation: u8,
     pending_token: u32,
     offset: u32,
     len: u32,
@@ -337,8 +338,22 @@ fn handle_write_bulk(
 ) {
     cache.invalidate();
     if let Some((ep, rel)) = mounts.resolve(path) {
-        let alive = mount::forward_write_bulk(ep, pending_token, offset, len, rel, response);
+        let diagnostic = operation == fs_abi::OP_WRITE_BULK_PROFILE;
+        let started = if diagnostic { usys::monotonic_16m() } else { 0 };
+        let alive =
+            mount::forward_write_bulk(operation, ep, pending_token, offset, len, rel, response);
+        if diagnostic
+            && response.len() == fs_abi::BULK_WRITE_SERVICE_PROFILE_BYTES
+            && response.get(0) == fs_abi::STATUS_OK
+        {
+            response.append(&(usys::monotonic_16m() - started).to_le_bytes());
+        }
         prune_if_dead(alive, ep, mounts, cache);
+        return;
+    }
+    if operation == fs_abi::OP_WRITE_BULK_PROFILE {
+        response.push(fs_abi::STATUS_ERR);
+        response.append(b"write profiling requires a mounted service\n");
         return;
     }
     let want = len as usize;
@@ -506,10 +521,22 @@ fn handle_request(
             let data = &rest[plen..];
             handle_write(offset, path, data, mounts, caps, cache, response);
         }
-        [fs_abi::OP_WRITE_BULK, a, b, c, d, e, f, g, h, path @ ..] if !path.is_empty() => {
+        [
+            op @ (fs_abi::OP_WRITE_BULK | fs_abi::OP_WRITE_BULK_PROFILE),
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            path @ ..,
+        ] if !path.is_empty() => {
             let offset = u32::from_le_bytes([*a, *b, *c, *d]);
             let len = u32::from_le_bytes([*e, *f, *g, *h]);
             handle_write_bulk(
+                *op,
                 pending_token,
                 offset,
                 len,

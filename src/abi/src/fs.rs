@@ -18,6 +18,8 @@
 //!                   (`IPC_BULK_READ`) -> `[STATUS_OK, bytes_written: u32 LE]`
 //! - `OP_UNLINK`:    `[8, path..]` via `IPC_CALL` -> `[STATUS_OK]` (file or empty dir)
 //! - `OP_MKDIR`:     `[9, path..]` via `IPC_CALL` -> `[STATUS_OK]`
+//! - `OP_WRITE_BULK_PROFILE`: `[12, offset: u32 LE, len: u32 LE, path..]`
+//!                   same grant as OP_WRITE_BULK, explicit diagnostic reply.
 //!
 //! Any reply with `status != STATUS_OK` carries a human-readable diagnostic in `reply[1..]`.
 
@@ -38,6 +40,17 @@ pub const OP_MKDIR: u8 = 9;
 pub const OP_READ_BULK_SINGLE: u8 = 10;
 /// Bulk-read control retaining the ext4 staging buffer and sector batching.
 pub const OP_READ_BULK_STAGED: u8 = 11;
+
+/// Explicit diagnostic write operation. Same request/grant as OP_WRITE_BULK.
+/// Unsupported services must reject it rather than silently omit timings.
+pub const OP_WRITE_BULK_PROFILE: u8 = 12;
+/// Successful diagnostic reply contains four ext4 phase times, SD read/write
+/// times, SD read/write call counts, and bulk-copy time. sysd appends forwarding
+/// time. All times are elapsed 16 MHz ticks, including scheduling and nested IO.
+/// Phases: path/create/truncate, allocation+zero, data writes, inode flush.
+/// IO times are nested in those phases; forwarding encloses the service work.
+pub const BULK_WRITE_SERVICE_PROFILE_BYTES: usize = 5 + 4 * 8 + 2 * 8 + 2 * 4 + 8;
+pub const BULK_WRITE_PROFILE_BYTES: usize = BULK_WRITE_SERVICE_PROFILE_BYTES + 8;
 
 /// Opt-in profiling for bulk-read operations. The request layout is unchanged;
 /// ext4 replies append service timings and sysd appends forwarding time.
@@ -95,6 +108,46 @@ pub const BULK_WRITE_HEADER: usize = 9;
 /// Byte length of a successful `OP_WRITE_BULK` reply: `[status: u8, bytes_written: u32 LE]`.
 pub const BULK_WRITE_REPLY_BYTES: usize = 5;
 
+/// Parsed diagnostic write response; counters are per request, never global.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteTimings {
+    pub phases: [u64; 4],
+    pub sd_ticks: [u64; 2],
+    pub sd_calls: [u32; 2],
+    pub copy_ticks: u64,
+    pub forward_ticks: u64,
+}
+
+impl WriteTimings {
+    pub fn decode(reply: &[u8]) -> Option<Self> {
+        if reply.len() != BULK_WRITE_PROFILE_BYTES || reply[0] != STATUS_OK {
+            return None;
+        }
+        let wide = |at| u64::from_le_bytes(reply[at..at + 8].try_into().unwrap());
+        let word = |at| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+        Some(Self {
+            phases: [wide(5), wide(13), wide(21), wide(29)],
+            sd_ticks: [wide(37), wide(45)],
+            sd_calls: [word(53), word(57)],
+            copy_ticks: wide(61),
+            forward_ticks: wide(69),
+        })
+    }
+    pub fn accumulate(&mut self, other: Self) {
+        for (a, b) in self.phases.iter_mut().zip(other.phases) {
+            *a += b;
+        }
+        for (a, b) in self.sd_ticks.iter_mut().zip(other.sd_ticks) {
+            *a += b;
+        }
+        for (a, b) in self.sd_calls.iter_mut().zip(other.sd_calls) {
+            *a += b;
+        }
+        self.copy_ticks += other.copy_ticks;
+        self.forward_ticks += other.forward_ticks;
+    }
+}
+
 /// Header bytes for `OP_MOUNT` / `OP_UNMOUNT` requests: `[op: u8]`.
 pub const MOUNT_HEADER: usize = 1;
 
@@ -107,6 +160,52 @@ pub const MAX_BULK_PATH: usize = IPC_BYTES - BULK_READ_HEADER;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_profile_requires_exact_successful_layout() {
+        let mut reply = [0; BULK_WRITE_PROFILE_BYTES];
+        assert!(BULK_WRITE_PROFILE_BYTES <= IPC_BYTES);
+        for (at, value) in [
+            (5, 11u64),
+            (13, 12),
+            (21, 13),
+            (29, 14),
+            (37, 15),
+            (45, 16),
+            (61, 17),
+            (69, 18),
+        ] {
+            reply[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        reply[53..57].copy_from_slice(&19u32.to_le_bytes());
+        reply[57..61].copy_from_slice(&20u32.to_le_bytes());
+        let result = WriteTimings::decode(&reply).unwrap();
+        assert_eq!(result.phases, [11, 12, 13, 14]);
+        assert_eq!(result.sd_ticks, [15, 16]);
+        assert_eq!(result.sd_calls, [19, 20]);
+        assert_eq!(result.copy_ticks, 17);
+        assert_eq!(result.forward_ticks, 18);
+        let mut sum = result;
+        sum.accumulate(result);
+        assert_eq!(sum.phases, [22, 24, 26, 28]);
+        assert_eq!(sum.sd_calls, [38, 40]);
+        assert_eq!(sum.copy_ticks, 34);
+        assert_eq!(sum.forward_ticks, 36);
+        for len in 0..BULK_WRITE_PROFILE_BYTES {
+            assert_eq!(WriteTimings::decode(&reply[..len]), None);
+        }
+        assert_eq!(
+            WriteTimings::decode(&[0; BULK_WRITE_PROFILE_BYTES + 1]),
+            None
+        );
+        reply[0] = STATUS_ERR;
+        assert_eq!(WriteTimings::decode(&reply), None);
+        assert_eq!(bulk_read_operation(OP_WRITE_BULK_PROFILE), None);
+        assert_eq!(
+            bulk_read_operation(OP_WRITE_BULK_PROFILE | BULK_READ_PROFILE),
+            None
+        );
+    }
 
     #[test]
     fn profiling_flag_only_normalizes_bulk_reads() {

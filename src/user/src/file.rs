@@ -476,7 +476,33 @@ pub fn fs_write_bulk(
     data: &[u8],
     response: &mut Buffer,
 ) -> Result<usize, ()> {
-    if data.is_empty() || fs::WRITE_HEADER + path.len() + data.len() <= abi::IPC_BYTES {
+    fs_write_bulk_inner(handle, path, offset, data, response, None)
+}
+
+/// Explicit diagnostic bulk write, including empty/tiny payloads. No inline
+/// fallback: every successful RPC must return the complete timing layout.
+pub fn fs_write_bulk_profiled(
+    handle: u32,
+    path: &[u8],
+    offset: u32,
+    data: &[u8],
+    response: &mut Buffer,
+    timings: &mut fs::WriteTimings,
+) -> Result<usize, ()> {
+    fs_write_bulk_inner(handle, path, offset, data, response, Some(timings))
+}
+
+fn fs_write_bulk_inner(
+    handle: u32,
+    path: &[u8],
+    offset: u32,
+    data: &[u8],
+    response: &mut Buffer,
+    mut timings: Option<&mut fs::WriteTimings>,
+) -> Result<usize, ()> {
+    if timings.is_none()
+        && (data.is_empty() || fs::WRITE_HEADER + path.len() + data.len() <= abi::IPC_BYTES)
+    {
         fs_write(handle, path, offset, data, response)?;
         return Ok(data.len());
     }
@@ -485,11 +511,23 @@ pub fn fs_write_bulk(
         return Err(());
     }
     let mut written = 0usize;
-    while written < data.len() {
+    loop {
         let chunk_len = (data.len() - written).min(BULK_CHUNK_MAX);
         let chunk = &data[written..written + chunk_len];
+        // IPC bulk grants require a nonempty readable range. A zero-length
+        // file mutation carries a private dummy byte that the service never reads.
+        let empty_grant = [0u8; 1];
+        let grant = if chunk.is_empty() {
+            &empty_grant[..]
+        } else {
+            chunk
+        };
         let mut request = Buffer::new();
-        request.push(OP_WRITE_BULK);
+        request.push(if timings.is_some() {
+            fs::OP_WRITE_BULK_PROFILE
+        } else {
+            OP_WRITE_BULK
+        });
         request.append(&(offset.saturating_add(written as u32)).to_le_bytes());
         request.append(&(chunk_len as u32).to_le_bytes());
         request.append(path);
@@ -499,8 +537,8 @@ pub fn fs_write_bulk(
             reply_ptr: response.mut_ptr() as u32,
             reply_cap: abi::IPC_BYTES as u32,
             timeout: 0,
-            bulk_ptr: chunk.as_ptr() as u32,
-            bulk_len: chunk_len as u32,
+            bulk_ptr: grant.as_ptr() as u32,
+            bulk_len: grant.len() as u32,
             bulk_flags: abi::IPC_BULK_READ,
             forward_token: 0,
         };
@@ -521,11 +559,21 @@ pub fn fs_write_bulk(
             return Err(());
         }
         let n = u32::from_le_bytes([s[1], s[2], s[3], s[4]]) as usize;
-        if n == 0 || n > chunk_len {
+        if let Some(timings) = timings.as_deref_mut() {
+            let Some(decoded) = fs::WriteTimings::decode(s) else {
+                io::ewrite(b"invalid write profiling reply\n");
+                return Err(());
+            };
+            timings.accumulate(decoded);
+        }
+        if (n == 0 && chunk_len != 0) || n > chunk_len {
             io::ewrite(b"short bulk write\n");
             return Err(());
         }
         written += n;
+        if written == data.len() {
+            break;
+        }
     }
     Ok(written)
 }

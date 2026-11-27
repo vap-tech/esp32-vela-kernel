@@ -40,6 +40,30 @@ pub trait BlockWrite: BlockRead {
     fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR]) -> Result<(), Error>;
 }
 
+/// Per-call diagnostic wall times. Ordinary writes use no clock reads.
+/// Allocation includes zeroing; device IO and scheduling are nested in phases.
+pub struct WriteProfile {
+    clock: Option<fn() -> u64>,
+    pub ticks: [u64; 4],
+}
+
+impl WriteProfile {
+    pub const fn new(clock: Option<fn() -> u64>) -> Self {
+        Self {
+            clock,
+            ticks: [0; 4],
+        }
+    }
+    fn now(&self) -> u64 {
+        self.clock.map_or(0, |clock| clock())
+    }
+    fn finish(&mut self, phase: usize, start: u64) {
+        if self.clock.is_some() {
+            self.ticks[phase] += self.now().wrapping_sub(start);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Inode {
     id: u32,
@@ -1270,6 +1294,19 @@ impl<B: BlockWrite> Ext4<B> {
     /// directory if absent. Writing at `offset == 0` truncates an existing file to
     /// `data.len()` and frees any excess blocks.
     pub fn write(&mut self, path: &[u8], offset: u32, data: &[u8]) -> Result<usize, Error> {
+        self.write_profiled(path, offset, data, &mut WriteProfile::new(None))
+    }
+
+    /// Same mutation path and error handling as write; timings accumulate across
+    /// chunks of one diagnostic RPC. Discard timing results on a failed write.
+    pub fn write_profiled(
+        &mut self,
+        path: &[u8],
+        offset: u32,
+        data: &[u8],
+        profile: &mut WriteProfile,
+    ) -> Result<usize, Error> {
+        let started = profile.now();
         let end = offset
             .checked_add(u32::try_from(data.len()).map_err(|_| Error::Unsupported)?)
             .ok_or(Error::Unsupported)?;
@@ -1299,21 +1336,28 @@ impl<B: BlockWrite> Ext4<B> {
             inode.size = end;
         }
 
+        profile.finish(0, started);
         let mut done = 0usize;
         while done < data.len() {
             let pos = offset + done as u32;
             let logical = pos / self.block_size;
             let within = pos % self.block_size;
             let step = (data.len() - done).min((self.block_size - within) as usize);
+            let started = profile.now();
             let phys = self.ensure_logical_block(&mut list, &mut count, logical)?;
+            profile.finish(1, started);
+            let started = profile.now();
             let base = self.block_address(phys)?;
             self.write_bytes(base + u64::from(within), &data[done..done + step])?;
+            profile.finish(2, started);
             done += step;
         }
 
+        let started = profile.now();
         inode.extents = Self::encode_leaf_extents(&list, count);
         let total = Self::total_leaf_blocks(&list, count);
         self.flush_inode(&inode, total)?;
+        profile.finish(3, started);
         Ok(done)
     }
 
@@ -1539,6 +1583,41 @@ mod tests {
         }
     }
 
+    fn check_write_profile(bytes: &[u8]) {
+        fn clock() -> u64 {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static TICKS: AtomicU64 = AtomicU64::new(0);
+            TICKS.fetch_add(10, Ordering::Relaxed)
+        }
+        let mut ordinary = Ext4::mount(Image(bytes.to_vec())).unwrap();
+        let mut measured = Ext4::mount(Image(bytes.to_vec())).unwrap();
+        let data = std::vec![0x5a; 5003];
+        for (offset, payload) in [(0, data.as_slice()), (5003, &data[..1001]), (0, &[])] {
+            let mut profile = WriteProfile::new(Some(clock));
+            assert_eq!(
+                ordinary.write(b"/profile.txt", offset, payload),
+                measured.write_profiled(b"/profile.txt", offset, payload, &mut profile)
+            );
+            assert!(profile.ticks[0] > 0 && profile.ticks[3] > 0);
+            if !payload.is_empty() {
+                assert!(profile.ticks[1] > 0 && profile.ticks[2] > 0);
+            } else {
+                assert_eq!(profile.ticks[1..], [0, 0, 10]);
+            }
+            assert_eq!(ordinary.device.0, measured.device.0);
+        }
+        let mut disabled = WriteProfile::new(None);
+        measured
+            .write_profiled(b"/profile.txt", 0, b"x", &mut disabled)
+            .unwrap();
+        assert_eq!(disabled.ticks, [0; 4]);
+        let mut profile = WriteProfile::new(Some(clock));
+        assert_eq!(
+            measured.write_profiled(b"/absent/child", 0, b"x", &mut profile),
+            Err(Error::NotFound)
+        );
+    }
+
     struct CountedImage {
         image: Image,
         writes: usize,
@@ -1678,6 +1757,7 @@ mod tests {
 
             let bytes = fs::read(&path).unwrap();
             check_zeroing(&bytes);
+            check_write_profile(&bytes);
             let mut fs_img = Ext4::mount(Image(bytes)).unwrap();
 
             // 1. Create a new small file in root.

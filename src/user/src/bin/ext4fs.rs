@@ -6,25 +6,48 @@ use core::cell::Cell;
 use vela_abi::{fs as fs_abi, syscall as abi};
 use vela_user::{
     Buffer,
-    ext4::{BlockRead, BlockWrite, Directory, Error, Ext4, File, SECTOR},
+    ext4::{BlockRead, BlockWrite, Directory, Error, Ext4, File, SECTOR, WriteProfile},
     sys,
 };
 
 vela_user::entry!(main);
 
-/// NOLOAD `.bss` staging buffer for `OP_READ_BULK` (keeps the 4 KiB service stack clear).
+/// NOLOAD `.bss` staging buffer for bulk file IO, kept off the service stack.
 #[repr(C, align(64))]
 struct BulkChunk([u8; 4096]);
 
 static mut BULK_CHUNK: BulkChunk = BulkChunk([0; 4096]);
 
+#[derive(Clone, Copy, Default)]
+struct IoTimes {
+    ticks: [u64; 2],
+    calls: [u32; 2],
+}
+
 struct Partition<'a> {
     profiled: &'a Cell<bool>,
+    io_times: &'a Cell<Option<IoTimes>>,
     handle: u32,
     sectors: u32,
 }
 
 impl Partition<'_> {
+    fn timed(&self, write: bool, call: impl FnOnce() -> u32) -> u32 {
+        let started = if self.io_times.get().is_some() {
+            sys::monotonic_16m()
+        } else {
+            0
+        };
+        let result = call();
+        if let Some(mut times) = self.io_times.get() {
+            let i = usize::from(write);
+            times.ticks[i] += sys::monotonic_16m().wrapping_sub(started);
+            times.calls[i] += 1;
+            self.io_times.set(Some(times));
+        }
+        result
+    }
+
     fn profile_flag(&self) -> u32 {
         if self.profiled.get() {
             abi::IO_PROFILE
@@ -43,16 +66,18 @@ impl BlockRead for Partition<'_> {
         if out.is_empty() || !out.len().is_multiple_of(SECTOR) || out.len() > 8 * SECTOR {
             return Err(Error::Io);
         }
-        if sys::call6(
-            abi::SD_PARTITION,
-            self.handle,
-            sector,
-            out.as_mut_ptr() as u32,
-            abi::SD_PARTITION_READ_BATCH | self.profile_flag(),
-            (out.len() / SECTOR) as u32,
-            0,
-        )
-        .0 == 0
+        if self.timed(false, || {
+            sys::call6(
+                abi::SD_PARTITION,
+                self.handle,
+                sector,
+                out.as_mut_ptr() as u32,
+                abi::SD_PARTITION_READ_BATCH | self.profile_flag(),
+                (out.len() / SECTOR) as u32,
+                0,
+            )
+            .0
+        }) == 0
         {
             Ok(())
         } else {
@@ -61,13 +86,15 @@ impl BlockRead for Partition<'_> {
     }
 
     fn read_sector(&mut self, sector: u32, out: &mut [u8; SECTOR]) -> Result<(), Error> {
-        if sys::call(
-            abi::SD_PARTITION,
-            self.handle,
-            sector,
-            out.as_mut_ptr() as u32,
-            self.profile_flag(),
-        ) == 0
+        if self.timed(false, || {
+            sys::call(
+                abi::SD_PARTITION,
+                self.handle,
+                sector,
+                out.as_mut_ptr() as u32,
+                self.profile_flag(),
+            )
+        }) == 0
         {
             Ok(())
         } else {
@@ -78,13 +105,15 @@ impl BlockRead for Partition<'_> {
 
 impl BlockWrite for Partition<'_> {
     fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR]) -> Result<(), Error> {
-        if sys::call(
-            abi::SD_PARTITION,
-            self.handle,
-            sector,
-            data.as_ptr() as u32,
-            abi::SD_PARTITION_WRITE,
-        ) == 0
+        if self.timed(true, || {
+            sys::call(
+                abi::SD_PARTITION,
+                self.handle,
+                sector,
+                data.as_ptr() as u32,
+                abi::SD_PARTITION_WRITE,
+            )
+        }) == 0
         {
             Ok(())
         } else {
@@ -97,6 +126,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
     // Single-threaded service: the current RPC selects profiling for every
     // read of its Partition, including metadata. Each request resets the Cell.
     let profiling = Cell::new(false);
+    let io_times = Cell::new(None);
     let mut mount = None;
     let mut mounted_epoch = 0;
     let mut opened: Option<(Buffer, File)> = None;
@@ -124,6 +154,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
         }
         response.clear();
         profiling.set(false);
+        io_times.set(None);
         let result = (|| -> Result<(), (u8, &'static [u8])> {
             let req = request.as_slice();
             let op = *req.first().ok_or((
@@ -142,6 +173,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                     | fs_abi::OP_READ_BULK_SINGLE
                     | fs_abi::OP_READ_BULK_STAGED
                     | fs_abi::OP_WRITE_BULK
+                    | fs_abi::OP_WRITE_BULK_PROFILE
                     | fs_abi::OP_UNLINK
                     | fs_abi::OP_MKDIR
             ) && bulk_op.is_none()
@@ -149,6 +181,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                 return Err((fs_abi::STATUS_ERR, b"unsupported request"));
             }
             profiling.set(profiled);
+            io_times.set((op == fs_abi::OP_WRITE_BULK_PROFILE).then(IoTimes::default));
 
             let epoch = sys::call(abi::SD_PARTITION, storage, 0, 0, abi::SD_PARTITION_EPOCH);
             if (epoch as i32) <= 0 {
@@ -168,6 +201,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                 mount = Some(
                     Ext4::mount(Partition {
                         profiled: &profiling,
+                        io_times: &io_times,
                         handle: storage,
                         sectors,
                     })
@@ -351,34 +385,68 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                     response.push(fs_abi::STATUS_OK);
                     Ok(())
                 }
-                [fs_abi::OP_WRITE_BULK, a, b, c, d, e, f, g, h, path @ ..] if !path.is_empty() => {
+                [
+                    op @ (fs_abi::OP_WRITE_BULK | fs_abi::OP_WRITE_BULK_PROFILE),
+                    a,
+                    b,
+                    c,
+                    d,
+                    e,
+                    f,
+                    g,
+                    h,
+                    path @ ..,
+                ] if !path.is_empty() => {
                     let mut offset = u32::from_le_bytes([*a, *b, *c, *d]);
                     let total_len = u32::from_le_bytes([*e, *f, *g, *h]) as usize;
                     opened = None;
                     directory = None;
+                    let diagnostic = *op == fs_abi::OP_WRITE_BULK_PROFILE;
+                    let mut phases = WriteProfile::new(if diagnostic {
+                        Some(sys::monotonic_16m)
+                    } else {
+                        None
+                    });
+                    let mut copy_ticks = 0u64;
                     if total_len == 0 {
-                        fs.write(path, offset, &[]).map_err(err_reply)?;
-                        response.push(fs_abi::STATUS_OK);
-                        response.append(&0u32.to_le_bytes());
-                        return Ok(());
+                        fs.write_profiled(path, offset, &[], &mut phases)
+                            .map_err(err_reply)?;
                     }
                     // SAFETY: single-threaded service, never re-entered.
                     let buf = unsafe { &mut (*core::ptr::addr_of_mut!(BULK_CHUNK)).0 };
                     let mut done = 0usize;
                     while done < total_len {
                         let step = (total_len - done).min(buf.len());
+                        let copy_at = if diagnostic { sys::monotonic_16m() } else { 0 };
                         let Ok(n) = sys::ipc_bulk_read(pending, done, &mut buf[..step]) else {
                             return Err((fs_abi::STATUS_ERR, b"bulk read failed"));
                         };
-                        if n == 0 {
-                            break;
+                        if diagnostic {
+                            copy_ticks += sys::monotonic_16m() - copy_at;
                         }
-                        fs.write(path, offset, &buf[..n]).map_err(err_reply)?;
+                        if n != step {
+                            return Err((fs_abi::STATUS_ERR, b"short bulk read"));
+                        }
+                        fs.write_profiled(path, offset, &buf[..n], &mut phases)
+                            .map_err(err_reply)?;
                         done += n;
                         offset = offset.saturating_add(n as u32);
                     }
                     response.push(fs_abi::STATUS_OK);
                     response.append(&(done as u32).to_le_bytes());
+                    if diagnostic {
+                        for ticks in phases.ticks {
+                            response.append(&ticks.to_le_bytes());
+                        }
+                        let times = io_times.get().unwrap();
+                        for ticks in times.ticks {
+                            response.append(&ticks.to_le_bytes());
+                        }
+                        for calls in times.calls {
+                            response.append(&calls.to_le_bytes());
+                        }
+                        response.append(&copy_ticks.to_le_bytes());
+                    }
                     Ok(())
                 }
                 [fs_abi::OP_UNLINK, path @ ..] if !path.is_empty() => {

@@ -1,10 +1,16 @@
 #![no_std]
 #![no_main]
 
-use vela_abi::syscall::{self as abi, SpawnCap, SpawnCaps};
+use vela_abi::{
+    fs::WriteTimings,
+    syscall::{self as abi, SpawnCap, SpawnCaps},
+};
 use vela_user::{
     Buffer, TextBuf,
-    file::{STATUS_NOENT, fs_load_arena, fs_mkdir, fs_unlink, fs_unmount, fs_write, fs_write_bulk},
+    file::{
+        STATUS_NOENT, fs_load_arena, fs_mkdir, fs_unlink, fs_unmount, fs_write, fs_write_bulk,
+        fs_write_bulk_profiled,
+    },
     io, sys,
     term::EscapeFilter,
 };
@@ -117,8 +123,92 @@ fn spawn_program(
     }
 }
 
+#[derive(Default)]
+struct RedirectProfile {
+    enabled: bool,
+    file: WriteTimings,
+    rpc_ticks: u64,
+    receive_ticks: u64,
+    requests: u32,
+    messages: u32,
+    bytes: u32,
+}
+
+impl RedirectProfile {
+    fn flush(
+        &mut self,
+        vfs: u32,
+        path: &[u8],
+        offset: u32,
+        data: &[u8],
+        response: &mut Buffer,
+    ) -> bool {
+        let at = if self.enabled {
+            sys::monotonic_16m()
+        } else {
+            0
+        };
+        let result = if self.enabled {
+            fs_write_bulk_profiled(vfs, path, offset, data, response, &mut self.file)
+        } else {
+            fs_write_bulk(vfs, path, offset, data, response)
+        };
+        if self.enabled {
+            self.rpc_ticks += sys::monotonic_16m() - at;
+            self.requests += 1;
+        }
+        match result {
+            Ok(n) if n == data.len() => {
+                self.bytes += n as u32;
+                true
+            }
+            _ => {
+                sys::write(b"redirect: write failed\n");
+                false
+            }
+        }
+    }
+    fn report(&self, wall: u64, failed: bool) {
+        fn value(label: &[u8], n: u64) {
+            let mut out = TextBuf::<96>::new();
+            out.append(label);
+            out.decimal64(n as u32, (n >> 32) as u32);
+            out.push(b'\n');
+            sys::write(out.as_slice());
+        }
+        if failed {
+            sys::write(b"[write profile incomplete]\n");
+        }
+        value(b"write bytes ", self.bytes as u64);
+        value(b"write requests ", self.requests as u64);
+        value(b"stream messages ", self.messages as u64);
+        for (label, ticks) in [
+            (b"drain_us ".as_slice(), wall),
+            (b"receive_us ", self.receive_ticks),
+            (b"rpc_us ", self.rpc_ticks),
+            (b"forward_us ", self.file.forward_ticks),
+            (b"prepare_us ", self.file.phases[0]),
+            (b"allocate_zero_us ", self.file.phases[1]),
+            (b"data_us ", self.file.phases[2]),
+            (b"inode_us ", self.file.phases[3]),
+            (b"sd_read_us ", self.file.sd_ticks[0]),
+            (b"sd_write_us ", self.file.sd_ticks[1]),
+            (b"bulk_copy_us ", self.file.copy_ticks),
+        ] {
+            value(label, ticks / 16);
+        }
+        value(b"sd_read_calls ", self.file.sd_calls[0] as u64);
+        value(b"sd_write_calls ", self.file.sd_calls[1] as u64);
+    }
+}
+
 #[inline(never)]
-fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8]) {
+fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8], profiled: bool) {
+    let mut profile = RedirectProfile {
+        enabled: profiled,
+        ..RedirectProfile::default()
+    };
+    let started = if profiled { sys::monotonic_16m() } else { 0 };
     // SAFETY: shell is single-threaded and never re-enters `drain_stream_to_file`.
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(REDIR_BUF) };
     let mut used = 0usize;
@@ -129,6 +219,7 @@ fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8]) {
     let mut chunk = [0u8; abi::IPC_BYTES];
 
     loop {
+        let recv_at = if profiled { sys::monotonic_16m() } else { 0 };
         let (res, _) = sys::call6(
             abi::RECV,
             pipe,
@@ -138,15 +229,19 @@ fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8]) {
             0,
             0,
         );
+        if profiled {
+            profile.receive_ticks += sys::monotonic_16m() - recv_at;
+        }
         if (res as i32) <= 0 || res as usize > chunk.len() {
             break;
         }
+        profile.messages += 1;
         let n = res as usize;
         if write_failed {
             continue;
         }
         if used + n > buf.len() {
-            if fs_write_bulk(vfs, path, offset, &buf[..used], &mut response).is_err() {
+            if !profile.flush(vfs, path, offset, &buf[..used], &mut response) {
                 write_failed = true;
                 continue;
             }
@@ -159,7 +254,10 @@ fn drain_stream_to_file(vfs: u32, pipe: u32, path: &[u8]) {
     }
 
     if !write_failed && (used > 0 || !wrote_any) {
-        let _ = fs_write_bulk(vfs, path, offset, &buf[..used], &mut response);
+        write_failed = !profile.flush(vfs, path, offset, &buf[..used], &mut response);
+    }
+    if profiled {
+        profile.report(sys::monotonic_16m() - started, write_failed);
     }
 }
 
@@ -263,7 +361,7 @@ fn resolve_external<'a>(
 }
 
 #[inline(never)]
-fn run_pipeline(left: &[u8], right: &[u8], out_path: Option<&[u8]>, caps: Caps) {
+fn run_pipeline(left: &[u8], right: &[u8], out_path: Option<&[u8]>, caps: Caps, profiled: bool) {
     let Ok(mid_pipe) = sys::endpoint_create_stream() else {
         sys::write(b"pipe: endpoint table full\n");
         return;
@@ -306,7 +404,7 @@ fn run_pipeline(left: &[u8], right: &[u8], out_path: Option<&[u8]>, caps: Caps) 
             .is_some()
                 && let Some(dest) = out_path
             {
-                drain_stream_to_file(caps.vfs, out_pipe, dest);
+                drain_stream_to_file(caps.vfs, out_pipe, dest, profiled);
             }
         }
     }
@@ -318,7 +416,7 @@ fn run_pipeline(left: &[u8], right: &[u8], out_path: Option<&[u8]>, caps: Caps) 
 }
 
 #[inline(never)]
-fn run_single(stage: &[u8], out_path: Option<&[u8]>, caps: Caps) {
+fn run_single(stage: &[u8], out_path: Option<&[u8]>, caps: Caps, profiled: bool) {
     let mut words = stage.splitn(2, |&b| b == b' ');
     let cmd = words.next().unwrap_or_default();
     let arg = words.next().unwrap_or_default().trim_ascii();
@@ -326,7 +424,7 @@ fn run_single(stage: &[u8], out_path: Option<&[u8]>, caps: Caps) {
     match cmd {
         b"help" => {
             sys::write(
-                b"\x1b[96mhelp\x1b[0m | \x1b[96mls\x1b[0m [path] | \x1b[96mcat\x1b[0m [path] | \x1b[96mwc\x1b[0m [path] | \x1b[96mecho\x1b[0m <val> | \x1b[96mmkdir\x1b[0m <path> | \x1b[96mrm\x1b[0m <path>\n\x1b[96mrun\x1b[0m <elf> [arg] | \x1b[96mstart\x1b[0m <drv.elf> [arg] | \x1b[96mumount\x1b[0m <path> | \x1b[96msdexport\x1b[0m [s|rw] | \x1b[96mexit\x1b[0m\nStreams: <cmd1> | <cmd2> [> <path>]   <cmd> > <path>   (writable /sd, /dev, /mnt)\n",
+                b"\x1b[96mhelp\x1b[0m | \x1b[96mls\x1b[0m [path] | \x1b[96mcat\x1b[0m [path] | \x1b[96mwc\x1b[0m [path] | \x1b[96mecho\x1b[0m <val> | \x1b[96mmkdir\x1b[0m <path> | \x1b[96mrm\x1b[0m <path>\n\x1b[96mrun\x1b[0m <elf> [arg] | \x1b[96mstart\x1b[0m <drv.elf> [arg] | \x1b[96mumount\x1b[0m <path> | \x1b[96msdexport\x1b[0m [s|rw] | \x1b[96mexit\x1b[0m\nProfiling: profilewrite <cmd> > </sd/path>\nStreams: <cmd1> | <cmd2> [> <path>]   <cmd> > <path>   (writable /sd, /dev, /mnt)\n",
             );
         }
         b"echo" => {
@@ -366,7 +464,7 @@ fn run_single(stage: &[u8], out_path: Option<&[u8]>, caps: Caps) {
                 if spawn_program(caps, path, prog_arg, 0, out_pipe, implicit, false, false)
                     .is_some()
                 {
-                    drain_stream_to_file(caps.vfs, out_pipe, dest);
+                    drain_stream_to_file(caps.vfs, out_pipe, dest, profiled);
                 }
                 let _ = sys::endpoint_close(out_pipe);
             } else {
@@ -379,6 +477,10 @@ fn run_single(stage: &[u8], out_path: Option<&[u8]>, caps: Caps) {
 
 fn command(line: &Buffer, caps: Caps) {
     let text = line.as_slice().trim_ascii();
+    let (profiled, text) = match text.strip_prefix(b"profilewrite ") {
+        Some(text) => (true, text.trim_ascii()),
+        None => (false, text),
+    };
     if text.is_empty() {
         return;
     }
@@ -394,6 +496,17 @@ fn command(line: &Buffer, caps: Caps) {
         (text, None)
     };
 
+    let first_command = pipeline.split(|&b| b == b' ').next().unwrap_or_default();
+    if profiled
+        && (out_path.is_none()
+            || matches!(
+                first_command,
+                b"help" | b"echo" | b"rm" | b"mkdir" | b"umount" | b"exit" | b"start"
+            ))
+    {
+        sys::write(b"usage: profilewrite <external cmd> > </path>\n");
+        return;
+    }
     if let Some(pos) = pipeline.iter().position(|&b| b == b'|') {
         let left = pipeline[..pos].trim_ascii();
         let right = pipeline[pos + 1..].trim_ascii();
@@ -401,9 +514,9 @@ fn command(line: &Buffer, caps: Caps) {
             sys::write(b"usage: <cmd1> | <cmd2> [> </path>]\n");
             return;
         }
-        run_pipeline(left, right, out_path, caps);
+        run_pipeline(left, right, out_path, caps, profiled);
     } else {
-        run_single(pipeline, out_path, caps);
+        run_single(pipeline, out_path, caps, profiled);
     }
 }
 

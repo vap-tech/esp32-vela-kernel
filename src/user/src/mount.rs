@@ -368,6 +368,7 @@ pub fn forward_read_bulk(
 /// the caller's readable bulk memory window bound to `forward_token`.
 /// Returns `false` if the backing endpoint is permanently dead (`-EBADF`/`-EPIPE`).
 pub fn forward_write_bulk(
+    operation: u8,
     endpoint: u32,
     forward_token: u32,
     offset: u32,
@@ -376,7 +377,7 @@ pub fn forward_write_bulk(
     response: &mut Buffer,
 ) -> bool {
     let mut fwd = Buffer::new();
-    fwd.push(fs_abi::OP_WRITE_BULK);
+    fwd.push(operation);
     fwd.append(&offset.to_le_bytes());
     fwd.append(&len.to_le_bytes());
     fwd.append(rel_path);

@@ -45,6 +45,7 @@ writing. The monitor uses Ctrl-R to reset and Ctrl-C to detach.
 | `ls [path]` | List `/`, `/proc`, `/sys`, `/sys/sentinel`, `/dev`, or any `/sd/<dir>` via `/sd/bin/ls.elf`. |
 | `cat <path>` | Read any file in `/proc`, `/sys`, `/dev`, or `/sd` via `/sd/bin/cat.elf`. |
 | `wc [path]` | Count LF lines, ASCII-delimited words and bytes from a file or stdin. |
+| `profilewrite <cmd> > /sd/<file>` | Run external command redirection with per-request ext4/SD/IPC wall-time measurements; ordinary writes do not read profiling clocks. |
 | `echo <val> [> <path>]` | Print text, or write control values to writable `/sys/*` and `/dev/*` nodes. |
 | `uptime` | Run `/sd/bin/uptime.elf` (or `cat /proc/uptime`). |
 | `run <elf> [arg]` | Run an RV32 static PIE ELF from `/sd` (up to 1 MiB) and wait for exit. |
