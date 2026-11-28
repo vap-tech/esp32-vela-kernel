@@ -77,6 +77,7 @@ remain immutable above the initial user SP for the process lifetime.
 | `app.files().create(path)` | Create or truncate a file on a writable service. Parent directory must exist. |
 | `File::read`, `write`, `seek`, `position` | Sequential bulk reads/writes and a local absolute byte cursor. |
 | `FileSystem::metadata`, `create_dir`, `remove` | File size/type, directory creation, file or empty-directory removal. |
+| `FileSystem::rename(src, dst)` | Rename a regular file in one directory. Both absolute paths together may use up to 94 bytes. An occupied destination is rejected. |
 | `memory::Memory::new(bytes)` | Owned zeroed PSRAM with safe slice access and release on Drop. Hardware backing rounds up to 64 KiB. No global allocator is installed. |
 | `process::Spawner::run(files, path, argument)` | Load an ELF, explicitly delegate VFS SEND and wait for the child. Requires a supplied spawn authority. |
 | `process::sleep_ticks(n)` | Sleep for n system ticks, 10 ms per tick. |

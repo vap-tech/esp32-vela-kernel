@@ -124,15 +124,39 @@ fn build_user_services(dir: &std::path::Path, out: &std::path::Path) {
         "-Crelocation-model=pie\x1f-Cstrip=symbols\x1f-Clink-arg=-pie\x1f-Clink-arg=-zmax-page-size=64\x1f-Clink-arg=-T{}",
         script.display()
     );
-    let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
-        .env_remove("RUSTFLAGS")
-        .env("CARGO_ENCODED_RUSTFLAGS", flags)
-        .env("VELA_BOARD_INIT", &board_init_text)
-        .args(["build", "--manifest-path"])
-        .arg(&manifest)
+    let cargo = |action: &str| {
+        let mut command = std::process::Command::new(std::env::var_os("CARGO").unwrap());
+        command
+            .env_remove("RUSTFLAGS")
+            .env("CARGO_ENCODED_RUSTFLAGS", &flags)
+            .env("VELA_BOARD_INIT", &board_init_text)
+            .args([action, "--manifest-path"])
+            .arg(&manifest)
+            .args([
+                "--release",
+                "--locked",
+                "--target",
+                "riscv32imac-unknown-none-elf",
+                "--target-dir",
+            ])
+            .arg(&user_target);
+        command
+    };
+    // sysd stays in fast internal SRAM. Crossing the aligned 64 KiB PIE
+    // allocation rounds it to 128 KiB, which cannot be allocated at boot.
+    let status = cargo("rustc")
         .args([
             "--bin",
             "vela-sysd",
+            "--",
+            "-Copt-level=z",
+            "-Clink-arg=--defsym=__vela_image_limit=65536",
+        ])
+        .status()
+        .expect("build sysd");
+    assert!(status.success(), "building sysd ELF failed");
+    let status = cargo("build")
+        .args([
             "--bin",
             "vela-ext4fs",
             "--bin",
@@ -143,13 +167,7 @@ fn build_user_services(dir: &std::path::Path, out: &std::path::Path) {
             "vela-kbd",
             "--bin",
             "vela-fbcon",
-            "--release",
-            "--locked",
-            "--target",
-            "riscv32imac-unknown-none-elf",
-            "--target-dir",
         ])
-        .arg(&user_target)
         .status()
         .expect("run cargo for vela-user services");
     assert!(status.success(), "building vela-user ELF services failed");

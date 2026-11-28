@@ -404,7 +404,7 @@ pub fn forward_write_bulk(
     true
 }
 
-fn forward_raw(endpoint: u32, request: &Buffer, timeout: u32, response: &mut Buffer) -> bool {
+pub fn forward_raw(endpoint: u32, request: &Buffer, timeout: u32, response: &mut Buffer) -> bool {
     let raw = sys::call6(
         abi::IPC_CALL,
         endpoint,

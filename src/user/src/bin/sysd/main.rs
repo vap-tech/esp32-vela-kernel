@@ -553,6 +553,33 @@ fn handle_request(
         [fs_abi::OP_UNMOUNT, prefix @ ..] if !prefix.is_empty() => {
             handle_unmount(pending_token, prefix, mounts, cache, response);
         }
+        [fs_abi::OP_RENAME, payload @ ..] => {
+            let Some((src, dst)) = fs_abi::decode_rename(payload) else {
+                response.push(fs_abi::STATUS_ERR);
+                response.append(b"invalid rename paths\n");
+                return;
+            };
+            if let (Some((ep, src_rel)), Some((dest_ep, dst_rel))) =
+                (mounts.resolve(src), mounts.resolve(dst))
+                && ep == dest_ep
+                && src_rel != b"/"
+                && dst_rel != b"/"
+                && !mounts.has_descendant(src)
+                && !mounts.has_descendant(dst)
+            {
+                let mut request = Buffer::new();
+                request.push(fs_abi::OP_RENAME);
+                request.push(src_rel.len() as u8);
+                request.append(src_rel);
+                request.append(dst_rel);
+                cache.invalidate();
+                let alive = mount::forward_raw(ep, &request, 500, response);
+                prune_if_dead(alive, ep, mounts, cache);
+            } else {
+                response.push(fs_abi::STATUS_ERR);
+                response.append(b"rename requires files on the same writable mount\n");
+            }
+        }
         [op @ (fs_abi::OP_UNLINK | fs_abi::OP_MKDIR), path @ ..] if !path.is_empty() => {
             cache.invalidate();
             if let Some((ep, rel)) = mounts.resolve(path) {

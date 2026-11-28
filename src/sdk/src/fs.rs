@@ -95,6 +95,14 @@ impl FileSystem {
         })
     }
 
+    /// Rename a regular file in the same directory. The destination must be unused.
+    pub fn rename(self, src: &[u8], dst: &[u8]) -> Result<()> {
+        if !wire::rename_paths_valid(src, dst) {
+            return Err(Error::InvalidArgument);
+        }
+        file::fs_rename(self.handle()?, src, dst, &mut Buffer::new()).map_err(status)
+    }
+
     pub fn remove(self, path: &[u8]) -> Result<()> {
         validate_path(path)?;
         file::fs_unlink(self.handle()?, path, &mut Buffer::new()).map_err(status)

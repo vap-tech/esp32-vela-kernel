@@ -44,6 +44,30 @@ pub const OP_READ_BULK_STAGED: u8 = 11;
 /// Explicit diagnostic write operation. Same request/grant as OP_WRITE_BULK.
 /// Unsupported services must reject it rather than silently omit timings.
 pub const OP_WRITE_BULK_PROFILE: u8 = 12;
+/// [13, source_length, source_path.., destination_path..], no replacement.
+pub const OP_RENAME: u8 = 13;
+
+pub fn rename_paths_valid(src: &[u8], dst: &[u8]) -> bool {
+    let valid = |path: &[u8]| {
+        path.strip_prefix(b"/").is_some_and(|relative| {
+            relative
+                .split(|&b| b == b'/')
+                .all(|part| !part.is_empty() && !matches!(part, b"." | b"..") && !part.contains(&0))
+        })
+    };
+    src.len() <= IPC_BYTES - 2
+        && dst.len() <= IPC_BYTES - 2 - src.len()
+        && valid(src)
+        && valid(dst)
+        && src.rsplitn(2, |&b| b == b'/').nth(1) == dst.rsplitn(2, |&b| b == b'/').nth(1)
+}
+
+pub fn decode_rename(payload: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&len, paths) = payload.split_first()?;
+    let (src, dst) = paths.split_at_checked(usize::from(len))?;
+    rename_paths_valid(src, dst).then_some((src, dst))
+}
+
 /// Successful diagnostic reply contains four ext4 phase times, SD read/write
 /// times, SD read/write call counts, and bulk-copy time. sysd appends forwarding
 /// time. All times are elapsed 16 MHz ticks, including scheduling and nested IO.
@@ -160,6 +184,28 @@ pub const MAX_BULK_PATH: usize = IPC_BYTES - BULK_READ_HEADER;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_wire_checks_both_paths_and_length() {
+        assert_eq!(
+            decode_rename(b"\x05/sd/a/sd/b"),
+            Some((b"/sd/a".as_slice(), b"/sd/b".as_slice()))
+        );
+        for bad in [
+            b"".as_slice(),
+            b"\xff/a/b",
+            b"\x02/a",
+            b"\x02/a/../b",
+            b"\x05/sd/a/x/b",
+            b"\x02/a/\0",
+        ] {
+            assert_eq!(decode_rename(bad), None);
+        }
+        let mut src = [b'a'; IPC_BYTES - 4];
+        src[0] = b'/';
+        assert!(rename_paths_valid(&src, b"/b"));
+        assert!(!rename_paths_valid(&src, b"/bb"));
+    }
 
     #[test]
     fn write_profile_requires_exact_successful_layout() {

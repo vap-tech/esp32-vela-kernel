@@ -63,6 +63,27 @@ fn fs_path_op(vfs_handle: u32, op: u8, path: &[u8], response: &mut Buffer) -> Re
     let mut request = Buffer::new();
     request.push(op);
     request.append(path);
+    file_mutation(vfs_handle, &request, response)
+}
+
+pub fn fs_rename(vfs_handle: u32, src: &[u8], dst: &[u8], response: &mut Buffer) -> Result<(), u8> {
+    response.clear();
+    if !fs::rename_paths_valid(src, dst) {
+        response.push(STATUS_ERR);
+        response.append(
+            b"rename needs two absolute paths in one directory that fit in one IPC message\n",
+        );
+        return Err(STATUS_ERR);
+    }
+    let mut request = Buffer::new();
+    request.push(fs::OP_RENAME);
+    request.push(src.len() as u8);
+    request.append(src);
+    request.append(dst);
+    file_mutation(vfs_handle, &request, response)
+}
+
+fn file_mutation(vfs_handle: u32, request: &Buffer, response: &mut Buffer) -> Result<(), u8> {
     let count = sys::call6(
         abi::IPC_CALL,
         vfs_handle,

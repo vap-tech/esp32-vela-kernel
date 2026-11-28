@@ -29,5 +29,6 @@ SECTIONS {
   } :data
   .dynamic : { *(.dynamic) } :data :dynamic
   .bss : { *(.bss .bss.* .sbss .sbss.* COMMON) } :data
+  ASSERT(. <= (DEFINED(__vela_image_limit) ? __vela_image_limit : 0xffffffff), "service exceeds reserved PIE allocation")
   /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment) }
 }

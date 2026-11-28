@@ -92,6 +92,7 @@ struct Inode {
 }
 
 struct DirEntry {
+    record_len: u32,
     id: u32,
     name_at: u64,
     name_len: usize,
@@ -441,6 +442,7 @@ impl<B: BlockRead> Ext4<B> {
             return Err(Error::Corrupt);
         }
         Ok(DirEntry {
+            record_len: len,
             id,
             name_at: addr + 8,
             name_len: name_len as usize,
@@ -449,6 +451,11 @@ impl<B: BlockRead> Ext4<B> {
     }
 
     fn lookup(&mut self, dir: &Inode, name: &[u8]) -> Result<Inode, Error> {
+        let entry = self.lookup_entry(dir, name)?;
+        self.inode(entry.id)
+    }
+
+    fn lookup_entry(&mut self, dir: &Inode, name: &[u8]) -> Result<DirEntry, Error> {
         self.check_directory(dir)?;
         let mut offset = 0;
         let mut buf = [0; 255];
@@ -457,7 +464,7 @@ impl<B: BlockRead> Ext4<B> {
             if entry.id != 0 && entry.name_len == name.len() {
                 self.read_bytes(entry.name_at, &mut buf[..name.len()])?;
                 if &buf[..name.len()] == name {
-                    return self.inode(entry.id);
+                    return Ok(entry);
                 }
             }
             offset = entry.next;
@@ -1578,6 +1585,35 @@ impl<B: BlockWrite> Ext4<B> {
         Ok(true)
     }
 
+    /// Rename one regular file without replacing an existing directory entry.
+    pub fn rename(&mut self, src: &[u8], dst: &[u8]) -> Result<(), Error> {
+        self.mutate(|fs| {
+            let (mut parent, old_name) = fs.resolve_parent(src)?;
+            let (dest_parent, new_name) = fs.resolve_parent(dst)?;
+            if dest_parent.id != parent.id {
+                return Err(Error::Unsupported);
+            }
+            let entry = fs.lookup_entry(&parent, old_name)?;
+            if fs.inode(entry.id)?.kind != 0x8000 {
+                return Err(Error::NotFile);
+            }
+            match fs.lookup_entry(&parent, new_name) {
+                Ok(_) => return Err(Error::AlreadyExists),
+                Err(Error::NotFound) => (),
+                Err(e) => return Err(e),
+            }
+            if 8 + new_name.len() <= entry.record_len as usize {
+                fs.write_bytes(entry.name_at, new_name)?;
+                fs.write_bytes(entry.name_at - 2, &[new_name.len() as u8])
+            } else {
+                fs.add_dir_entry(&mut parent, new_name, entry.id, 1)?;
+                // An unused ext4 dirent has inode zero. Its rec_len still
+                // leads to the next entry, including after a slack split.
+                fs.write_bytes(entry.name_at - 8, &0u32.to_le_bytes())
+            }
+        })
+    }
+
     /// Remove a regular file or an empty directory at `path`.
     pub fn unlink(&mut self, path: &[u8]) -> Result<(), Error> {
         self.mutate(|fs| fs.unlink_inner(path))
@@ -1873,10 +1909,15 @@ mod tests {
                     .map(|_| ()),
                 3 => fs.mkdir(b"/new-dir"),
                 4 => fs.unlink(b"/etc/existing.bin"),
+                5 => fs.rename(b"/etc/existing.bin", b"/etc/x"),
+                6 => fs.rename(
+                    b"/etc/existing.bin",
+                    b"/etc/a-longer-name-for-the-existing-file.bin",
+                ),
                 _ => fs.mutate(|fs| fs.adjust_sb_free_blocks(-1)),
             }
         }
-        for op in 0..6 {
+        for op in 0..8 {
             let device = |fail, apply| FaultImage {
                 image: Image(bytes.to_vec()),
                 writes: 0,
@@ -2179,6 +2220,8 @@ mod tests {
         fs::create_dir_all(files.join("etc")).unwrap();
         let initial: Vec<u8> = (0..10_000).map(|i| (i % 239) as u8 + 1).collect();
         fs::write(files.join("etc/existing.bin"), &initial).unwrap();
+        // Pack existing.bin before another live entry to exercise relocation.
+        fs::write(files.join("etc/z"), b"neighbor").unwrap();
 
         for (block, inode) in [
             ("1024", "128"),
@@ -2243,6 +2286,23 @@ mod tests {
             assert_eq!(fs_img.write(b"/etc/existing.bin", 0, b"short"), Ok(5));
             // 4. Create an empty 0-byte file.
             assert_eq!(fs_img.write(b"/empty.txt", 0, b""), Ok(0));
+            let id = fs_img.open(b"/etc/existing.bin").unwrap().0.id;
+            let relocated = b"/etc/the-existing-file-with-a-long-name";
+            let before = fs_img.device.0.clone();
+            assert_eq!(
+                fs_img.rename(b"/etc/existing.bin", b"/etc/z"),
+                Err(Error::AlreadyExists)
+            );
+            assert_eq!(
+                fs_img.rename(b"/etc/existing.bin", b"/outside"),
+                Err(Error::Unsupported)
+            );
+            assert_eq!(fs_img.rename(b"/etc", b"/renamed"), Err(Error::NotFile));
+            assert_eq!(fs_img.device.0, before);
+            fs_img.rename(b"/etc/existing.bin", relocated).unwrap();
+            assert_eq!(fs_img.stat(b"/etc/existing.bin"), Err(Error::NotFound));
+            assert_eq!(fs_img.open(relocated).unwrap().0.id, id);
+            fs_img.rename(relocated, b"/etc/existing.bin").unwrap();
             // 5. Reject writing inside a missing directory or onto a directory itself.
             assert_eq!(fs_img.write(b"/nope/a.txt", 0, b"x"), Err(Error::NotFound));
             assert_eq!(fs_img.write(b"/etc", 0, b"x"), Err(Error::NotFile));

@@ -60,6 +60,7 @@ writing. The monitor uses Ctrl-R to reset and Ctrl-C to detach.
 | `echo <val> [> <path>]` | Print text, or write control values to writable `/sys/*` and `/dev/*` nodes. |
 | `uptime` | Run `/sd/bin/uptime.elf` (or `cat /proc/uptime`). |
 | `run <elf> [arg]` | Run an RV32 static PIE ELF from `/sd` (up to 1 MiB) and wait for exit. |
+| `mv /directory/old /directory/new` | Run `/sd/bin/mv.elf` to rename a regular file in the same directory. The destination must be unused. |
 | `sdexport [seconds \| rw]` | Run `/sd/bin/sdexport.elf` to export the microSD card over USB-C (read-only timeout or writable until host eject). |
 | `exit` | Exit the shell (`init` automatically respawns it). |
 
@@ -453,7 +454,7 @@ reading the `0x48xx_xxxx` bus alias), and renders the 80×22 ANSI console. Writi
 `echo off > /sys/display` stops scanout, disables backlight, releases the `InFlight`
 DMA hold, and returns the 2 MiB region to the 32 MiB pool.
 
-The local release snapshot of 2026-11-28 has a 263,684-byte SRAM payload
+The local release snapshot of 2026-11-28 has a 264,068-byte SRAM payload
 (including bundled service ELFs), a 1,728-byte SPM `.entry` and 41,328 bytes
 of kernel BSS. Build scripts report the sizes for each new image.
 
@@ -480,7 +481,7 @@ mkfs.ext4 -b 4096 -O ^metadata_csum,^metadata_csum_seed,^orphan_file /dev/SD_PAR
 
 Build external utilities with `./scripts/build-tools.sh` and copy all ELF
 files from `target/sd/bin/` (`shell.elf`, `cat.elf`, `ls.elf`, `uptime.elf`,
-`sdexport.elf`) into the card's `bin/` directory, then unmount cleanly before
+`mv.elf`, `sdexport.elf`) into the card's `bin/` directory, then unmount cleanly before
 inserting the card:
 
 ```console
