@@ -13,6 +13,7 @@ pub enum Error {
     NoSpace,
     AlreadyExists,
     NotEmpty,
+    NeedsRecovery,
 }
 
 pub trait BlockRead {
@@ -129,6 +130,9 @@ pub struct Ext4<B> {
     desc_size: u16,
     is_64bit: bool,
     descriptors: u64,
+    mutation_active: bool,
+    mutation_started: bool,
+    poisoned: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -173,6 +177,9 @@ impl<B: BlockRead> Ext4<B> {
             desc_size: 0,
             is_64bit: false,
             descriptors: 0,
+            mutation_active: false,
+            mutation_started: false,
+            poisoned: false,
         };
         let mut sb = [0; 512];
         fs.read_bytes(1024, &mut sb)?;
@@ -182,8 +189,10 @@ impl<B: BlockRead> Ext4<B> {
         let incompat = le32(&sb, 0x60);
         // FILETYPE and EXTENTS required. Allow 64BIT descriptor layout and FLEX_BG.
         // Recovery, metadata checksums, inline data, encryption and bigalloc are unsupported.
-        if le16(&sb, 0x3a) != 1
-            || le32(&sb, 0x4c) != 1
+        if le16(&sb, 0x3a) != 1 {
+            return Err(Error::NeedsRecovery);
+        }
+        if le32(&sb, 0x4c) != 1
             || le32(&sb, 0xe8) != 0 // legacy orphan list
             || incompat & 0x42 != 0x42
             || incompat & !0x2c2 != 0
@@ -606,7 +615,44 @@ impl<B: BlockRead> Ext4<B> {
 }
 
 impl<B: BlockWrite> Ext4<B> {
+    /// Failed mutations require offline checking; never clean an uncertain volume.
+    pub fn needs_recovery(&self) -> bool {
+        self.poisoned
+    }
+
+    fn mutate<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.poisoned || self.mutation_active {
+            return Err(Error::NeedsRecovery);
+        }
+        self.mutation_active = true;
+        self.mutation_started = false;
+        let result = operation(self);
+        self.mutation_active = false;
+        if self.mutation_started && result.is_ok() {
+            // All synchronous data/metadata writes completed before the clean marker.
+            // Remain poisoned if even this final write has uncertain completion.
+            self.poisoned = false;
+            if let Err(error) = self.write_bytes(1024 + 0x3a, &1u16.to_le_bytes()) {
+                self.poisoned = true;
+                return Err(error);
+            }
+        }
+        result
+    }
+
     fn write_bytes(&mut self, mut offset: u64, mut data: &[u8]) -> Result<(), Error> {
+        if self.mutation_active && !self.mutation_started {
+            self.mutation_started = true;
+            self.poisoned = true;
+            // First persist !EXT4_VALID_FS. Recursion only writes the marker;
+            // no allocation, truncation or user data has been modified yet.
+            self.write_bytes(1024 + 0x3a, &0u16.to_le_bytes())?;
+        } else if self.poisoned && !self.mutation_active {
+            return Err(Error::NeedsRecovery);
+        }
         let limit = u64::from(self.blocks) * u64::from(self.block_size);
         if offset > limit || data.len() as u64 > limit - offset {
             return Err(Error::Corrupt);
@@ -635,6 +681,11 @@ impl<B: BlockWrite> Ext4<B> {
             } else {
                 self.cache.copy_from_slice(&data[..SECTOR]);
                 self.cached_sector = Some(sector);
+            }
+            if self.mutation_active && sector == 1024 / SECTOR as u32 {
+                // A caller may have staged this sector before the dirty marker.
+                // Its old VALID_FS bit must never make an active mutation clean.
+                put_le16(&mut self.cache, 0x3a, 0);
             }
             if let Err(e) = self.device.write_sector(sector, &self.cache) {
                 self.cached_sector = None;
@@ -1353,6 +1404,16 @@ impl<B: BlockWrite> Ext4<B> {
         data: &[u8],
         profile: &mut WriteProfile,
     ) -> Result<usize, Error> {
+        self.mutate(|fs| fs.write_inner(path, offset, data, profile))
+    }
+
+    fn write_inner(
+        &mut self,
+        path: &[u8],
+        offset: u32,
+        data: &[u8],
+        profile: &mut WriteProfile,
+    ) -> Result<usize, Error> {
         let started = profile.now();
         let end = offset
             .checked_add(u32::try_from(data.len()).map_err(|_| Error::Unsupported)?)
@@ -1410,6 +1471,10 @@ impl<B: BlockWrite> Ext4<B> {
 
     /// Create a new empty directory at `path` inside an existing parent directory.
     pub fn mkdir(&mut self, path: &[u8]) -> Result<(), Error> {
+        self.mutate(|fs| fs.mkdir_inner(path))
+    }
+
+    fn mkdir_inner(&mut self, path: &[u8]) -> Result<(), Error> {
         let path = if path.len() > 1 {
             path.strip_suffix(b"/").unwrap_or(path)
         } else {
@@ -1510,6 +1575,10 @@ impl<B: BlockWrite> Ext4<B> {
 
     /// Remove a regular file or an empty directory at `path`.
     pub fn unlink(&mut self, path: &[u8]) -> Result<(), Error> {
+        self.mutate(|fs| fs.unlink_inner(path))
+    }
+
+    fn unlink_inner(&mut self, path: &[u8]) -> Result<(), Error> {
         let path = if path.len() > 1 {
             path.strip_suffix(b"/").unwrap_or(path)
         } else {
@@ -1760,6 +1829,100 @@ mod tests {
                 &expected
             );
         }
+    }
+
+    struct FaultImage {
+        image: Image,
+        writes: usize,
+        fail: usize,
+        apply: bool,
+    }
+    impl BlockRead for FaultImage {
+        fn sectors(&self) -> u32 {
+            self.image.sectors()
+        }
+        fn read_sector(&mut self, sector: u32, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+            self.image.read_sector(sector, out)
+        }
+    }
+    impl BlockWrite for FaultImage {
+        fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR]) -> Result<(), Error> {
+            self.writes += 1;
+            if self.writes == self.fail {
+                if self.apply {
+                    self.image.write_sector(sector, data)?;
+                }
+                return Err(Error::Io);
+            }
+            self.image.write_sector(sector, data)
+        }
+    }
+
+    fn check_mutation_failures(bytes: &[u8]) {
+        fn run(fs: &mut Ext4<FaultImage>, op: usize) -> Result<(), Error> {
+            match op {
+                0 => fs.write(b"/new.dat", 0, &[0x5a; 8192]).map(|_| ()),
+                1 => fs.write(b"/etc/existing.bin", 0, b"short").map(|_| ()),
+                2 => fs
+                    .write(b"/etc/existing.bin", 10000, &[0x5a; 8192])
+                    .map(|_| ()),
+                3 => fs.mkdir(b"/new-dir"),
+                4 => fs.unlink(b"/etc/existing.bin"),
+                _ => fs.mutate(|fs| fs.adjust_sb_free_blocks(-1)),
+            }
+        }
+        for op in 0..6 {
+            let device = |fail, apply| FaultImage {
+                image: Image(bytes.to_vec()),
+                writes: 0,
+                fail,
+                apply,
+            };
+            let mut good = Ext4::mount(device(usize::MAX, false)).unwrap();
+            run(&mut good, op).unwrap();
+            assert!(!good.needs_recovery());
+            let count = good.device.writes;
+            for fail in 1..=count {
+                for apply in [false, true] {
+                    let mut fs = Ext4::mount(device(fail, apply)).unwrap();
+                    assert_eq!(
+                        run(&mut fs, op),
+                        Err(Error::Io),
+                        "op={op} fail={fail} apply={apply}"
+                    );
+                    assert!(fs.needs_recovery());
+                    let writes = fs.device.writes;
+                    assert_eq!(fs.write(b"/blocked", 0, b"x"), Err(Error::NeedsRecovery));
+                    assert_eq!(fs.mkdir(b"/blocked"), Err(Error::NeedsRecovery));
+                    assert_eq!(fs.unlink(b"/etc/existing.bin"), Err(Error::NeedsRecovery));
+                    assert_eq!(fs.device.writes, writes);
+                    if fail == 1 && !apply {
+                        assert_eq!(fs.device.image.0, bytes); // dirty marker never reached media
+                    } else if fail == count && apply {
+                        assert_eq!(fs.device.image.0, good.device.image.0); // clean marker committed
+                    } else {
+                        assert!(matches!(
+                            Ext4::mount(fs.device.image),
+                            Err(Error::NeedsRecovery)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_non_io_mutation_failure(bytes: &[u8]) {
+        let mut fs = Ext4::mount(Image(bytes.to_vec())).unwrap();
+        assert_eq!(fs.write(b"/absent/child", 0, b"x"), Err(Error::NotFound));
+        assert!(!fs.needs_recovery());
+        assert_eq!(fs.device.0, bytes);
+        let result = fs.mutate(|fs| {
+            fs.adjust_sb_free_blocks(0)?;
+            Err::<(), _>(Error::NoSpace)
+        });
+        assert_eq!(result, Err(Error::NoSpace));
+        assert!(fs.needs_recovery());
+        assert!(matches!(Ext4::mount(fs.device), Err(Error::NeedsRecovery)));
     }
 
     fn check_superblock_counter(bytes: &[u8]) {
@@ -2032,6 +2195,8 @@ mod tests {
             check_inode_flush(&bytes);
             check_batched_writes(&bytes);
             check_superblock_counter(&bytes);
+            check_mutation_failures(&bytes);
+            check_non_io_mutation_failure(&bytes);
             check_write_profile(&bytes);
             let mut fs_img = Ext4::mount(Image(bytes)).unwrap();
 

@@ -353,6 +353,29 @@ fn echo_to_pipe(text: &[u8], pipe: u32) -> bool {
     sys::call(abi::SEND, pipe, payload.ptr() as u32, 0, 0) == 0
 }
 
+/// Resident escape hatch: the external sdexport ELF cannot be loaded from a
+/// quarantined filesystem. Repair itself remains an explicit host operation.
+fn recover_sd(display: u32) {
+    sys::write(b"USB-C writable recovery export. Unmount and eject on host.\n");
+    if sys::call(abi::SD_EXPORT, display, abi::SD_EXPORT_START_RW, 0, 0) != 0 {
+        sys::write(b"sdrecover: export unavailable\n");
+        return;
+    }
+    loop {
+        match sys::call(abi::SD_EXPORT, display, abi::SD_EXPORT_POLL, 0, 0) {
+            0 => sys::sleep_ticks(1),
+            1 => {
+                sys::call(abi::YIELD, 0, 0, 0, 0);
+            }
+            abi::SD_EXPORT_EJECTED => break,
+            _ => {
+                sys::write(b"sdrecover: transport error\n");
+                break;
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn rm_command(path: &[u8], vfs: u32) {
     if !path.starts_with(b"/") {
@@ -491,7 +514,7 @@ fn run_single(stage: &[u8], out_path: Option<&[u8]>, caps: Caps, profiled: bool)
     match cmd {
         b"help" => {
             sys::write(
-                b"\x1b[96mhelp\x1b[0m | \x1b[96mls\x1b[0m [path] | \x1b[96mcat\x1b[0m [path] | \x1b[96mwc\x1b[0m [path] | \x1b[96mecho\x1b[0m <val> | \x1b[96mmkdir\x1b[0m <path> | \x1b[96mrm\x1b[0m <path>\n\x1b[96mrun\x1b[0m <elf> [arg] | \x1b[96mstart\x1b[0m <drv.elf> [arg] | \x1b[96mumount\x1b[0m <path> | \x1b[96msdexport\x1b[0m [s|rw] | \x1b[96mexit\x1b[0m\nProfiling: profilewrite <cmd> > </sd/path>\nStreams: <cmd1> | <cmd2> [> <path>]   <cmd> > <path>   (writable /sd, /dev, /mnt)\n",
+                b"\x1b[96mhelp\x1b[0m | \x1b[96mls\x1b[0m [path] | \x1b[96mcat\x1b[0m [path] | \x1b[96mwc\x1b[0m [path] | \x1b[96mecho\x1b[0m <val> | \x1b[96mmkdir\x1b[0m <path> | \x1b[96mrm\x1b[0m <path>\n\x1b[96mrun\x1b[0m <elf> [arg] | \x1b[96mstart\x1b[0m <drv.elf> [arg] | \x1b[96mumount\x1b[0m <path> | \x1b[96msdexport\x1b[0m [s|rw] | \x1b[96mexit\x1b[0m\nRecovery: sdrecover (resident writable USB export)\nProfiling: profilewrite <cmd> > </sd/path>\nStreams: <cmd1> | <cmd2> [> <path>]   <cmd> > <path>   (writable /sd, /dev, /mnt)\n",
             );
         }
         b"echo" => {
@@ -502,6 +525,8 @@ fn run_single(stage: &[u8], out_path: Option<&[u8]>, caps: Caps, profiled: bool)
                 sys::write(b"\n");
             }
         }
+        b"sdrecover" if arg.is_empty() && out_path.is_none() => recover_sd(caps.display),
+        b"sdrecover" => sys::write(b"usage: sdrecover (host repair, then eject)\n"),
         b"rm" => rm_command(arg, caps.vfs),
         b"mkdir" => mkdir_command(arg, caps.vfs),
         b"umount" => umount_command(arg, caps.vfs),
@@ -568,7 +593,14 @@ fn command(line: &Buffer, caps: Caps) {
         && (out_path.is_none()
             || matches!(
                 first_command,
-                b"help" | b"echo" | b"rm" | b"mkdir" | b"umount" | b"exit" | b"start"
+                b"help"
+                    | b"echo"
+                    | b"rm"
+                    | b"mkdir"
+                    | b"umount"
+                    | b"exit"
+                    | b"start"
+                    | b"sdrecover"
             ))
     {
         sys::write(b"usage: profilewrite <external cmd> > </path>\n");

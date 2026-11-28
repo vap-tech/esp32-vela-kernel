@@ -1,5 +1,51 @@
 # Roadmap
 
+## Отказ многоблочной записи и quarantine, 28 ноября 2026
+
+Public write/write_profiled, mkdir и unlink выполняются под mutation guard.
+Перед первым изменением на диск записывается !EXT4_VALID_FS. Только после
+успеха всех синхронных записей флаг возвращается в VALID_FS. Ошибка до первой
+мутации, например отсутствующий parent, не изменяет том. Любая ошибка после
+первой попытки изменения оставляет объект poisoned; последующие изменения
+отвергаются без IO. Подготовленный заранее сектор superblock принудительно
+сохраняет dirty bit в активной операции, чтобы старый снимок не снял marker.
+Ошибка записи clean marker тоже считается неопределённым завершением.
+
+Ext4fs запоминает recovery epoch и блокирует все файловые запросы этой epoch.
+Автоматическое пересоздание mount после Error::Io не обходит блокировку.
+Новая epoch после USB-eject разрешает попытку mount; dirty том возвращает
+NeedsRecovery до offline e2fsck. Marker переживает restart сервиса/reboot.
+Это fail-closed detection, не журнал, rollback или гарантия от torn writes,
+нарушения порядка записи самим носителем и потери ранее записанных данных.
+Сбой может оставить leaked blocks или несогласованные inode/bitmap для fsck.
+
+Встроенный sdrecover в живом shell запускает writable USB export без ELF
+на SD. На хосте нужно размонтировать раздел, выполнить e2fsck и штатно eject.
+Автоматический repair не выполняется. После холодного boot с dirty SD shell
+не загрузится; до отдельного recovery boot нужен внешний кардридер.
+
+Host fault injection перебирает каждую секторную запись создания, усечения,
+дописывания, mkdir, unlink и обновления superblock, с отказом до изменения
+и после полного применения сектора. Проверены quarantine без дальнейших
+записей, отказ remount, успешный commit clean marker с ошибочным return,
+неизменённый диск при отказе первого marker и non-IO ошибка после мутации.
+Успешные операции проходят mkfs/e2fsck 1/2/4-КиБ матрицу; fmt/check/release
+прошли. Частичный tear внутри сектора и аппаратные ошибки не инжектировались.
+
+На Tab5 профиль копии 131084 байта: requests=3, SD writes=183 вместо177,
+SD reads=169, drain=2,835483 с, inode=0,022672 с. Добавлены два marker writes
+на каждый из трёх chunks. wc дал 1 4 131084. Создание каталога, запись,
+чтение и unlink прошли. Linux cmp подтвердил копию побайтно. До экспорта
+scanout frames=2297, FIFO=1021, underruns=0, dma_errors=0.
+Kernel BSS=41328, SPM=1728, payload=261316. Bootloader/layout не менялись.
+Resident sdrecover проверен на здоровом томе: USB export → штатный eject →
+возврат того же shell. Hardware IO faults и repair реальной карты не выполнялись.
+После cleanup корень карты содержит lost+found/bin/hello.txt,
+scanout frames=15786, FIFO=1021, underruns=14, dma_errors=0.
+
+Следующий шаг — fault-aware выделение последовательных блоков с группировкой
+bitmap/descriptor; dirty guard теперь не позволит продолжить IO после отказа.
+
 ## Сокращение повторных metadata writes, 27 ноября 2026
 
 Low/high части free-block counter находятся в первом секторе superblock.

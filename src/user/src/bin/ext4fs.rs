@@ -160,6 +160,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
     let io_times = Cell::new(None);
     let mut mount = None;
     let mut mounted_epoch = 0;
+    let mut recovery_epoch = None;
     let mut opened: Option<(Buffer, File)> = None;
     let mut directory: Option<(Buffer, Directory)> = None;
     let mut request = Buffer::new();
@@ -218,7 +219,11 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
             if (epoch as i32) <= 0 {
                 return Err((fs_abi::STATUS_ERR, b"SD system partition unavailable"));
             }
+            if recovery_epoch == Some(epoch) {
+                return Err(err_reply(Error::NeedsRecovery));
+            }
             if epoch != mounted_epoch {
+                recovery_epoch = None;
                 mount = None;
                 opened = None;
                 directory = None;
@@ -530,6 +535,12 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
             }
         })();
         if let Err((status, error)) = result {
+            if mount.as_ref().is_some_and(|fs| fs.needs_recovery()) {
+                recovery_epoch = Some(mounted_epoch);
+                mount = None;
+                opened = None;
+                directory = None;
+            }
             if error == message(Error::Io) {
                 mount = None;
                 opened = None;
@@ -562,5 +573,6 @@ fn message(error: Error) -> &'static [u8] {
         Error::NoSpace => b"no space left on device",
         Error::AlreadyExists => b"file or directory already exists",
         Error::NotEmpty => b"directory not empty",
+        Error::NeedsRecovery => b"volume requires offline e2fsck",
     }
 }

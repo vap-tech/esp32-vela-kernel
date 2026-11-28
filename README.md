@@ -31,6 +31,13 @@ Free-block counter halves are also updated in one sector write.
 The current path wrote 632 sectors in 177 SD write calls and took 2.22 s on
 Tab5, compared with the preceding 2.92 s sample. Timings and their limits are recorded in the roadmap.
 
+Mutations persist a dirty superblock marker before their first data/metadata
+write and clear it only after success. A failed mutation quarantines the volume;
+Vela requires offline e2fsck before mounting it again. This is failure detection,
+not journaling or rollback. A running shell can use the resident `sdrecover`
+command to export the card for host repair. Cold boot from a dirty system SD
+still requires an external card reader because shell itself lives on SD.
+
 ## Build and run
 
 The build requires Rustup, Clang with RISC-V support, `espflash`
@@ -451,7 +458,7 @@ reading the `0x48xx_xxxx` bus alias), and renders the 80×22 ANSI console. Writi
 `echo off > /sys/display` stops scanout, disables backlight, releases the `InFlight`
 DMA hold, and returns the 2 MiB region to the 32 MiB pool.
 
-The local release snapshot of 2026-11-27 has a 260,268-byte SRAM payload
+The local release snapshot of 2026-11-28 has a 261,316-byte SRAM payload
 (including bundled service ELFs), a 1,728-byte SPM `.entry` and 41,328 bytes
 of kernel BSS. Build scripts report the sizes for each new image.
 
