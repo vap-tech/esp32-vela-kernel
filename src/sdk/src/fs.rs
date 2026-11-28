@@ -103,6 +103,14 @@ impl FileSystem {
         file::fs_rename(self.handle()?, src, dst, &mut Buffer::new()).map_err(status)
     }
 
+    /// Publish a staged regular file at an existing regular-file path in the same directory.
+    pub fn replace(self, src: &[u8], dst: &[u8]) -> Result<()> {
+        if !wire::rename_paths_valid(src, dst) {
+            return Err(Error::InvalidArgument);
+        }
+        file::fs_replace(self.handle()?, src, dst, &mut Buffer::new()).map_err(status)
+    }
+
     pub fn remove(self, path: &[u8]) -> Result<()> {
         validate_path(path)?;
         file::fs_unlink(self.handle()?, path, &mut Buffer::new()).map_err(status)

@@ -553,7 +553,7 @@ fn handle_request(
         [fs_abi::OP_UNMOUNT, prefix @ ..] if !prefix.is_empty() => {
             handle_unmount(pending_token, prefix, mounts, cache, response);
         }
-        [fs_abi::OP_RENAME, payload @ ..] => {
+        [op @ (fs_abi::OP_RENAME | fs_abi::OP_REPLACE), payload @ ..] => {
             let Some((src, dst)) = fs_abi::decode_rename(payload) else {
                 response.push(fs_abi::STATUS_ERR);
                 response.append(b"invalid rename paths\n");
@@ -568,7 +568,7 @@ fn handle_request(
                 && !mounts.has_descendant(dst)
             {
                 let mut request = Buffer::new();
-                request.push(fs_abi::OP_RENAME);
+                request.push(*op);
                 request.push(src_rel.len() as u8);
                 request.append(src_rel);
                 request.append(dst_rel);

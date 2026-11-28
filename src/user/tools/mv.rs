@@ -14,16 +14,24 @@ fn main(vfs: u32, arg: u32, len: u32, stdin: u32, stdout: u32, _: u32) -> ! {
         let mut words = args
             .split(u8::is_ascii_whitespace)
             .filter(|w| !w.is_empty());
-        if let (Some(src), Some(dst), None) = (words.next(), words.next(), words.next()) {
+        let first = words.next();
+        let replace = first == Some(b"--replace");
+        let src = if replace { words.next() } else { first };
+        if let (Some(src), Some(dst), None) = (src, words.next(), words.next()) {
             let mut response = Buffer::new();
-            if file::fs_rename(vfs, src, dst, &mut response).is_err() {
+            let result = if replace {
+                file::fs_replace(vfs, src, dst, &mut response)
+            } else {
+                file::fs_rename(vfs, src, dst, &mut response)
+            };
+            if result.is_err() {
                 io::ewrite(response.as_slice().get(1..).unwrap_or(b"rename failed\n"));
             }
             io::close_stdout();
             sys::process_exit();
         }
     }
-    io::ewrite(b"usage: mv /directory/old /directory/new\n");
+    io::ewrite(b"usage: mv [--replace] /directory/old /directory/new\n");
     io::close_stdout();
     sys::process_exit();
 }

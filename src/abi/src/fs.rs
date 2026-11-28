@@ -46,6 +46,8 @@ pub const OP_READ_BULK_STAGED: u8 = 11;
 pub const OP_WRITE_BULK_PROFILE: u8 = 12;
 /// [13, source_length, source_path.., destination_path..], no replacement.
 pub const OP_RENAME: u8 = 13;
+/// Same packet as OP_RENAME. Both files must exist; publish src at dst.
+pub const OP_REPLACE: u8 = 14;
 
 pub fn rename_paths_valid(src: &[u8], dst: &[u8]) -> bool {
     let valid = |path: &[u8]| {

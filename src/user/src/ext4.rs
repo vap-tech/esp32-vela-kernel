@@ -1587,6 +1587,14 @@ impl<B: BlockWrite> Ext4<B> {
 
     /// Rename one regular file without replacing an existing directory entry.
     pub fn rename(&mut self, src: &[u8], dst: &[u8]) -> Result<(), Error> {
+        self.rename_file(src, dst, false)
+    }
+
+    pub fn replace(&mut self, src: &[u8], dst: &[u8]) -> Result<(), Error> {
+        self.rename_file(src, dst, true)
+    }
+
+    fn rename_file(&mut self, src: &[u8], dst: &[u8], replace: bool) -> Result<(), Error> {
         self.mutate(|fs| {
             let (mut parent, old_name) = fs.resolve_parent(src)?;
             let (dest_parent, new_name) = fs.resolve_parent(dst)?;
@@ -1598,8 +1606,9 @@ impl<B: BlockWrite> Ext4<B> {
                 return Err(Error::NotFile);
             }
             match fs.lookup_entry(&parent, new_name) {
+                Ok(old) if replace => return fs.replace_entry(&entry, &old),
                 Ok(_) => return Err(Error::AlreadyExists),
-                Err(Error::NotFound) => (),
+                Err(Error::NotFound) if !replace => (),
                 Err(e) => return Err(e),
             }
             if 8 + new_name.len() <= entry.record_len as usize {
@@ -1612,6 +1621,39 @@ impl<B: BlockWrite> Ext4<B> {
                 fs.write_bytes(entry.name_at - 8, &0u32.to_le_bytes())
             }
         })
+    }
+
+    fn replace_entry(&mut self, entry: &DirEntry, old: &DirEntry) -> Result<(), Error> {
+        // Two names for the same inode already refer to identical contents.
+        if old.id == entry.id {
+            return Ok(());
+        }
+        let target = self.inode(old.id)?;
+        if target.kind != 0x8000 {
+            return Err(Error::NotFile);
+        }
+        let links = self.read_inode_links(old.id)?;
+        if links == 0 {
+            return Err(Error::Corrupt);
+        }
+        // Preflight reclamation before changing either directory entry.
+        let blocks = if links == 1 {
+            let addr = self.inode_addr(old.id)?;
+            let mut raw = [0; 128];
+            self.read_bytes(addr, &mut raw)?;
+            if le32(&raw, 104) != 0 || le16(&raw, 118) != 0 {
+                return Err(Error::Unsupported); // external xattr block
+            }
+            Some(self.parse_leaf_extents(&target.extents)?)
+        } else {
+            None
+        };
+        self.write_bytes(old.name_at - 8, &entry.id.to_le_bytes())?;
+        self.write_bytes(entry.name_at - 8, &0u32.to_le_bytes())?;
+        match blocks {
+            Some((list, count)) => self.reclaim_inode(old.id, list, count),
+            None => self.write_inode_links(old.id, links - 1),
+        }
     }
 
     /// Remove a regular file or an empty directory at `path`.
@@ -1657,7 +1699,7 @@ impl<B: BlockWrite> Ext4<B> {
             return Err(Error::NotEmpty);
         }
         // Validate extent tree before mutating parent directory.
-        let (mut list, mut count) = self.parse_leaf_extents(&target.extents)?;
+        let (list, count) = self.parse_leaf_extents(&target.extents)?;
 
         // Unlink directory entry from parent.
         let block_base = self
@@ -1692,12 +1734,21 @@ impl<B: BlockWrite> Ext4<B> {
         };
 
         if drop_inode {
-            self.truncate_extents(&mut list, &mut count, 0)?;
-            let addr = self.inode_addr(target_id)?;
-            self.zero_bytes(addr, usize::from(self.inode_size))?;
-            self.free_inode(target_id)?;
+            self.reclaim_inode(target_id, list, count)?;
         }
         Ok(())
+    }
+
+    fn reclaim_inode(
+        &mut self,
+        id: u32,
+        mut list: [LeafExtent; 4],
+        mut count: usize,
+    ) -> Result<(), Error> {
+        self.truncate_extents(&mut list, &mut count, 0)?;
+        let addr = self.inode_addr(id)?;
+        self.zero_bytes(addr, usize::from(self.inode_size))?;
+        self.free_inode(id)
     }
 }
 
@@ -1914,10 +1965,11 @@ mod tests {
                     b"/etc/existing.bin",
                     b"/etc/a-longer-name-for-the-existing-file.bin",
                 ),
+                7 => fs.replace(b"/etc/z", b"/etc/existing.bin"),
                 _ => fs.mutate(|fs| fs.adjust_sb_free_blocks(-1)),
             }
         }
-        for op in 0..8 {
+        for op in 0..9 {
             let device = |fail, apply| FaultImage {
                 image: Image(bytes.to_vec()),
                 writes: 0,
@@ -2220,6 +2272,8 @@ mod tests {
         fs::create_dir_all(files.join("etc")).unwrap();
         let initial: Vec<u8> = (0..10_000).map(|i| (i % 239) as u8 + 1).collect();
         fs::write(files.join("etc/existing.bin"), &initial).unwrap();
+        fs::write(files.join("etc/linked"), b"v1").unwrap();
+        fs::hard_link(files.join("etc/linked"), files.join("etc/alias")).unwrap();
         // Pack existing.bin before another live entry to exercise relocation.
         fs::write(files.join("etc/z"), b"neighbor").unwrap();
 
@@ -2323,6 +2377,39 @@ mod tests {
             // Also keep one newly created dir + file to verify e2fsck on persisted dirs.
             assert_eq!(fs_img.write(b"/tmp/keep.txt", 0, b"kept"), Ok(4));
 
+            let alias = b"/etc/alias";
+            let linked = b"/etc/linked";
+            let link_id = fs_img.open(alias).unwrap().0.id;
+            fs_img.replace(alias, linked).unwrap();
+            assert_eq!(fs_img.open(alias).unwrap().0.id, link_id);
+            assert_eq!(fs_img.read_inode_links(link_id).unwrap(), 2);
+            fs_img.write(b"/etc/source", 0, b"updated").unwrap();
+            fs_img.replace(b"/etc/source", linked).unwrap();
+            assert_eq!(fs_img.open(alias).unwrap().0.id, link_id);
+            assert_eq!(fs_img.read_inode_links(link_id).unwrap(), 1);
+            assert_ne!(fs_img.open(linked).unwrap().0.id, link_id);
+            let old = b"/tmp/installed";
+            let staged = b"/tmp/update";
+            fs_img.write(old, 0, b"v1").unwrap();
+            let old_inode = fs_img.open(old).unwrap().0.id;
+            fs_img.write(staged, 0, b"partial").unwrap();
+            let mut buf = [0; 8];
+            let installed = fs_img.open(old).unwrap();
+            assert_eq!(installed.0.id, old_inode);
+            assert_eq!(fs_img.read(&installed, 0, &mut buf).unwrap(), 2);
+            assert_eq!(&buf[..2], b"v1");
+            assert_eq!(
+                fs_img.replace(staged, b"/tmp/missing"),
+                Err(Error::NotFound)
+            );
+            fs_img.write(staged, 0, b"v2").unwrap();
+            let new_inode = fs_img.open(staged).unwrap().0.id;
+            fs_img.replace(staged, old).unwrap();
+            assert_eq!(fs_img.stat(staged), Err(Error::NotFound));
+            let installed = fs_img.open(old).unwrap();
+            assert_eq!(installed.0.id, new_inode);
+            assert_eq!(fs_img.read(&installed, 0, &mut buf).unwrap(), 2);
+            assert_eq!(&buf[..2], b"v2");
             // The service stages 64-KiB writes but still copies/DMA-transfers
             // at most 4 KiB per syscall. Exercise its filesystem call sizes.
             let bulk: Vec<u8> = (0..131084).map(|i| (i * 37 + i / 251) as u8).collect();

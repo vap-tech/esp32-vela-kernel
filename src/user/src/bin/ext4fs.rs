@@ -207,6 +207,7 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                     | fs_abi::OP_WRITE_BULK
                     | fs_abi::OP_WRITE_BULK_PROFILE
                     | fs_abi::OP_RENAME
+                    | fs_abi::OP_REPLACE
                     | fs_abi::OP_UNLINK
                     | fs_abi::OP_MKDIR
             ) && bulk_op.is_none()
@@ -518,12 +519,17 @@ fn main(endpoint: u32, storage: u32, mount_vfs: u32, _a3: u32, _a4: u32, _a5: u3
                     }
                     Ok(())
                 }
-                [fs_abi::OP_RENAME, payload @ ..] => {
+                [op @ (fs_abi::OP_RENAME | fs_abi::OP_REPLACE), payload @ ..] => {
                     let (src, dst) = fs_abi::decode_rename(payload)
                         .ok_or((fs_abi::STATUS_ERR, b"invalid rename paths".as_slice()))?;
                     opened = None;
                     directory = None;
-                    fs.rename(src, dst).map_err(err_reply)?;
+                    if *op == fs_abi::OP_REPLACE {
+                        fs.replace(src, dst)
+                    } else {
+                        fs.rename(src, dst)
+                    }
+                    .map_err(err_reply)?;
                     response.push(fs_abi::STATUS_OK);
                     Ok(())
                 }

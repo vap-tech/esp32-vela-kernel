@@ -67,6 +67,25 @@ fn fs_path_op(vfs_handle: u32, op: u8, path: &[u8], response: &mut Buffer) -> Re
 }
 
 pub fn fs_rename(vfs_handle: u32, src: &[u8], dst: &[u8], response: &mut Buffer) -> Result<(), u8> {
+    rename_request(fs::OP_RENAME, vfs_handle, src, dst, response)
+}
+
+pub fn fs_replace(
+    vfs_handle: u32,
+    src: &[u8],
+    dst: &[u8],
+    response: &mut Buffer,
+) -> Result<(), u8> {
+    rename_request(fs::OP_REPLACE, vfs_handle, src, dst, response)
+}
+
+fn rename_request(
+    op: u8,
+    vfs_handle: u32,
+    src: &[u8],
+    dst: &[u8],
+    response: &mut Buffer,
+) -> Result<(), u8> {
     response.clear();
     if !fs::rename_paths_valid(src, dst) {
         response.push(STATUS_ERR);
@@ -76,7 +95,7 @@ pub fn fs_rename(vfs_handle: u32, src: &[u8], dst: &[u8], response: &mut Buffer)
         return Err(STATUS_ERR);
     }
     let mut request = Buffer::new();
-    request.push(fs::OP_RENAME);
+    request.push(op);
     request.push(src.len() as u8);
     request.append(src);
     request.append(dst);
