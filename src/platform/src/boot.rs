@@ -149,7 +149,10 @@ extern "C" fn rust_main() -> ! {
     let (init_proc, _, _) = runtime
         .load_elf_in(INIT_ELF, MemoryClass::Psram, false)
         .expect("init ELF");
-    let (console_proc, _, _) = runtime.load_elf(CONSOLE_ELF, false).expect("console ELF");
+    // USB input sleeps on its IRQ. Reserve aligned internal SRAM for fbcon.
+    let (console_proc, _, _) = runtime
+        .load_elf_in(CONSOLE_ELF, MemoryClass::Psram, false)
+        .expect("console ELF");
     let (ext4fs, _, _) = runtime
         .load_elf_in(EXT4FS_ELF, MemoryClass::Psram, false)
         .expect("ext4fs ELF");

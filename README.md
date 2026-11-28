@@ -18,18 +18,13 @@ served through SD operations of up to 4 KiB. The ordinary 64 KiB path
 reached 2.2–2.3 MiB/s on Tab5. Detailed service/kernel timings are enabled
 by an explicit profiling request. Measurements and their limits are
 recorded in [the roadmap](docs/roadmap.md).
-New ext4 blocks are zeroed one 512-byte sector per write before publishing
-the extent. Inode size, block count and extents are updated in one sector write,
-preserving the other inode fields and neighboring inodes. Shell redirection
-assembles exact 64 KiB chunks in private PSRAM, with a 2 KiB fallback.
-For 131084 bytes, shell redirection uses 3 file RPCs instead of the earlier 66.
-Aligned ext4 data and block zeroing now use native CMD25 batches of up to
-4 KiB through private DMA SRAM; metadata and partial sectors retain CMD24.
-ext4fs stages writes in a separate 64 KiB PSRAM arena, with 4 KiB kernel
-copies and SD commands, and flushes the inode once per staged chunk.
-Free-block counter halves are also updated in one sector write.
-The current path wrote 632 sectors in 177 SD write calls and took 2.22 s on
-Tab5, compared with the preceding 2.92 s sample. Timings and their limits are recorded in the roadmap.
+On writes, shell redirection assembles 64 KiB chunks in private PSRAM
+(2 KiB fallback). The ext4 service stages each chunk in its own arena,
+claims consecutive free blocks with one bitmap, group descriptor and
+superblock update per run, and flushes the inode once per chunk.
+New blocks are zeroed before their extents are published. Aligned data and
+zeroing use native CMD25 batches of up to 4 KiB through private DMA SRAM.
+Metadata and partial sectors use CMD24.
 
 Mutations persist a dirty superblock marker before their first data/metadata
 write and clear it only after success. A failed mutation quarantines the volume;
@@ -458,7 +453,7 @@ reading the `0x48xx_xxxx` bus alias), and renders the 80×22 ANSI console. Writi
 `echo off > /sys/display` stops scanout, disables backlight, releases the `InFlight`
 DMA hold, and returns the 2 MiB region to the 32 MiB pool.
 
-The local release snapshot of 2026-11-28 has a 261,316-byte SRAM payload
+The local release snapshot of 2026-11-28 has a 262,276-byte SRAM payload
 (including bundled service ELFs), a 1,728-byte SPM `.entry` and 41,328 bytes
 of kernel BSS. Build scripts report the sizes for each new image.
 

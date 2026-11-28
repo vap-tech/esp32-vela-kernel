@@ -1,5 +1,17 @@
 # Roadmap
 
+## Последовательное выделение ext4, 28 ноября 2026
+
+Один поиск от физической подсказки с возвратом к началу карты обслуживает
+и одиночный блок, и серию. Серия ограничена запросом, свободными битами,
+сектором bitmap, группой и соседними extent. На серию записываются одна
+bitmap, один descriptor и один superblock. Все блоки обнуляются до публикации.
+
+Tab5, тот же файл 131084 байта, одно измерение с активным дисплеем.
+SD write calls 183 → 93, read calls 169 → 47, allocate_zero 1,175 → 0,362 с,
+время drain 2,835 → 2,001 с. Scanout сообщил 934 кадра и 0 underruns.
+USB RX сервис размещён в PSRAM, чтобы сохранить внутреннюю SRAM для fbcon.
+
 ## Отказ многоблочной записи и quarantine, 28 ноября 2026
 
 Public write/write_profiled, mkdir и unlink выполняются под mutation guard.
@@ -42,9 +54,6 @@ Resident sdrecover проверен на здоровом томе: USB export �
 возврат того же shell. Hardware IO faults и repair реальной карты не выполнялись.
 После cleanup корень карты содержит lost+found/bin/hello.txt,
 scanout frames=15786, FIFO=1021, underruns=14, dma_errors=0.
-
-Следующий шаг — fault-aware выделение последовательных блоков с группировкой
-bitmap/descriptor; dirty guard теперь не позволит продолжить IO после отказа.
 
 ## Сокращение повторных metadata writes, 27 ноября 2026
 

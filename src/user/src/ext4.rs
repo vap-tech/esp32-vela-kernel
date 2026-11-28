@@ -229,6 +229,7 @@ impl<B: BlockRead> Ext4<B> {
             || fs.inodes < 2
             || fs.per_group == 0
             || blocks_per_group == 0
+            || blocks_per_group > fs.block_size * 8
             || fs.inodes.div_ceil(fs.per_group) > (fs.blocks - first).div_ceil(blocks_per_group)
             || !(128..=fs.block_size).contains(&u32::from(fs.inode_size))
             || !fs.inode_size.is_power_of_two()
@@ -614,6 +615,35 @@ impl<B: BlockRead> Ext4<B> {
     }
 }
 
+/// Claim the first free span inside [start, end) of one bitmap sector.
+fn claim_bitmap_run(
+    bits: &mut [u8; SECTOR],
+    start: u32,
+    end: u32,
+    wanted: u32,
+) -> Option<(u32, u32)> {
+    let mut bit = start;
+    while bit < end {
+        let byte = bits[(bit / 8) as usize] | ((1 << (bit % 8)) - 1);
+        if byte != 0xff {
+            bit = bit / 8 * 8 + (!byte).trailing_zeros();
+            break;
+        }
+        bit = (bit / 8 + 1) * 8;
+    }
+    let first = bit;
+    while bit < end && bit - first < wanted {
+        let byte = &mut bits[(bit / 8) as usize];
+        let mask = 1 << (bit % 8);
+        if *byte & mask != 0 {
+            break;
+        }
+        *byte |= mask;
+        bit += 1;
+    }
+    (bit > first).then_some((first, bit - first))
+}
+
 impl<B: BlockWrite> Ext4<B> {
     /// Failed mutations require offline checking; never clean an uncertain volume.
     pub fn needs_recovery(&self) -> bool {
@@ -855,78 +885,47 @@ impl<B: BlockWrite> Ext4<B> {
         self.write_bytes(1024 + 0x10, &next.to_le_bytes())
     }
 
-    fn group_block_count(&self, group: u32) -> u32 {
-        let start = self.first_data_block + group * self.blocks_per_group;
-        self.blocks.saturating_sub(start).min(self.blocks_per_group)
-    }
-
-    fn claim_block_in_group(&mut self, group: u32, bit: u32) -> Result<bool, Error> {
-        let mut desc = self.read_desc(group)?;
-        let flags = le16(&desc, 0x12);
-        let free = self.desc_free_blocks(&desc);
-        if flags & 0x2 != 0 || free == 0 || bit >= self.group_block_count(group) {
-            return Ok(false);
-        }
-        let bitmap = self.block_address(le32(&desc, 0x00))?;
-        let byte_addr = bitmap + u64::from(bit / 8);
-        let mut b = [0u8; 1];
-        self.read_bytes(byte_addr, &mut b)?;
-        let mask = 1u8 << (bit % 8);
-        if b[0] & mask != 0 {
-            return Ok(false);
-        }
-        b[0] |= mask;
-        self.write_bytes(byte_addr, &b)?;
-        self.set_desc_free_blocks(&mut desc, free - 1);
-        self.write_desc(group, &desc)?;
-        self.adjust_sb_free_blocks(-1)?;
-        Ok(true)
-    }
-
-    fn alloc_block(&mut self, hint: Option<u32>) -> Result<u32, Error> {
-        if let Some(target) = hint
-            && target >= self.first_data_block
-            && target < self.blocks
-        {
-            let rel = target - self.first_data_block;
-            let group = rel / self.blocks_per_group;
-            let bit = rel % self.blocks_per_group;
-            if self.claim_block_in_group(group, bit)? {
-                return Ok(target);
-            }
-        }
-        for group in 0..self.groups {
-            let mut desc = self.read_desc(group)?;
-            let flags = le16(&desc, 0x12);
-            let free = self.desc_free_blocks(&desc);
-            if flags & 0x2 != 0 || free == 0 {
-                continue;
-            }
-            let bitmap = self.block_address(le32(&desc, 0x00))?;
-            let max_bits = self.group_block_count(group);
-            let byte_count = max_bits.div_ceil(8);
-            let mut chunk = [0u8; 64];
-            let mut byte_idx = 0u32;
-            while byte_idx < byte_count {
-                let step = (byte_count - byte_idx).min(chunk.len() as u32) as usize;
-                self.read_bytes(bitmap + u64::from(byte_idx), &mut chunk[..step])?;
-                for (i, &val) in chunk[..step].iter().enumerate() {
-                    if val == 0xff {
-                        continue;
-                    }
-                    let bit_in_byte = (!val).trailing_zeros();
-                    let bit = (byte_idx + i as u32) * 8 + bit_in_byte;
-                    if bit >= max_bits {
-                        break;
-                    }
-                    let new_byte = [val | (1u8 << bit_in_byte)];
-                    self.write_bytes(bitmap + u64::from(byte_idx + i as u32), &new_byte)?;
-                    self.set_desc_free_blocks(&mut desc, free - 1);
-                    self.write_desc(group, &desc)?;
-                    self.adjust_sb_free_blocks(-1)?;
-                    return Ok(self.first_data_block + group * self.blocks_per_group + bit);
+    /// Search from the physical hint, wrapping once. A run fits in one bitmap
+    /// sector so claiming it costs one bitmap, descriptor and superblock update.
+    fn alloc_run(&mut self, hint: Option<u32>, wanted: u32) -> Result<(u32, u32), Error> {
+        let first = hint
+            .filter(|&b| b >= self.first_data_block && b < self.blocks)
+            .unwrap_or(self.first_data_block)
+            - self.first_data_block;
+        let total = self.blocks - self.first_data_block;
+        for range in [first..total, 0..first] {
+            let mut cursor = range.start;
+            while cursor < range.end {
+                let group = cursor / self.blocks_per_group;
+                let group_base = cursor - cursor % self.blocks_per_group;
+                let start = cursor - group_base;
+                let end = (range.end - group_base).min(self.blocks_per_group);
+                cursor = group_base + end;
+                let mut desc = self.read_desc(group)?;
+                let free = self.desc_free_blocks(&desc);
+                if le16(&desc, 0x12) & 0x2 != 0 || free == 0 {
+                    continue;
                 }
-                byte_idx += step as u32;
+                let bitmap = self.block_address(le32(&desc, 0))?;
+                const BITS: u32 = SECTOR as u32 * 8;
+                for sector in start / BITS..end.div_ceil(BITS) {
+                    let base = sector * BITS;
+                    let addr = bitmap + u64::from(sector) * SECTOR as u64;
+                    let mut bits = [0u8; SECTOR];
+                    self.read_bytes(addr, &mut bits)?;
+                    if let Some((bit, len)) = claim_bitmap_run(
+                        &mut bits,
+                        start.saturating_sub(base),
+                        (end - base).min(BITS),
+                        wanted.min(free),
+                    ) {
+                        self.write_bytes(addr, &bits)?;
+                        self.set_desc_free_blocks(&mut desc, free - len);
+                        self.write_desc(group, &desc)?;
+                        self.adjust_sb_free_blocks(-i64::from(len))?;
+                        return Ok((self.first_data_block + group_base + base + bit, len));
+                    }
+                }
             }
         }
         Err(Error::NoSpace)
@@ -1048,16 +1047,28 @@ impl<B: BlockWrite> Ext4<B> {
             return Err(Error::Corrupt);
         }
         let mut out = [LeafExtent::default(); 4];
+        let mut logical_end = 0;
         for (i, dst) in out.iter_mut().take(entries).enumerate() {
             let off = 12 + 12 * i;
             let len = le16(extents, off + 4);
             if len == 0 || len > 32768 || le16(extents, off + 6) != 0 {
                 return Err(Error::Unsupported);
             }
+            let logical = le32(extents, off);
+            let start = le32(extents, off + 8);
+            if logical < logical_end
+                || start == 0
+                || start
+                    .checked_add(u32::from(len))
+                    .is_none_or(|end| end > self.blocks)
+            {
+                return Err(Error::Corrupt);
+            }
+            logical_end = logical.checked_add(u32::from(len)).ok_or(Error::Corrupt)?;
             *dst = LeafExtent {
-                logical: le32(extents, off),
+                logical,
                 len,
-                start: le32(extents, off + 8),
+                start,
             };
         }
         Ok((out, entries))
@@ -1180,82 +1191,75 @@ impl<B: BlockWrite> Ext4<B> {
         })
     }
 
-    fn ensure_logical_block(
+    fn ensure_run(
         &mut self,
         list: &mut [LeafExtent; 4],
         count: &mut usize,
         logical: u32,
-    ) -> Result<u32, Error> {
+        wanted: u32,
+    ) -> Result<(u32, u32), Error> {
+        let pos = list[..*count].partition_point(|ext| ext.logical <= logical);
+        let mut limit = wanted.min(32768);
         let mut hint = None;
-        for ext in list.iter().take(*count) {
-            let end = ext.logical + u32::from(ext.len);
-            if logical >= ext.logical && logical < end {
-                return Ok(ext.start + (logical - ext.logical));
+        if pos > 0 {
+            let prev = list[pos - 1];
+            let delta = logical - prev.logical;
+            let len = u32::from(prev.len);
+            if delta < len {
+                return Ok((prev.start + delta, wanted.min(len - delta)));
             }
-            if end == logical {
-                hint = Some(ext.start + u32::from(ext.len));
+            if delta == len && len < 32768 {
+                hint = prev.start.checked_add(len);
+                limit = limit.min(32768 - len);
             }
         }
-        let phys = self.alloc_block(hint)?;
-        if let Err(e) = self.zero_block(phys) {
-            let _ = self.free_block(phys);
-            return Err(e);
-        }
-        // Find sorted insertion index.
-        let mut pos = 0;
-        while pos < *count && list[pos].logical < logical {
-            pos += 1;
-        }
-        // Coalesce with preceding extent if contiguous.
-        if pos > 0
-            && list[pos - 1].logical + u32::from(list[pos - 1].len) == logical
-            && list[pos - 1].start + u32::from(list[pos - 1].len) == phys
-            && list[pos - 1].len < 32768
-        {
-            list[pos - 1].len += 1;
-            // Also merge with following extent if now contiguous.
-            if pos < *count {
-                let prev = list[pos - 1];
-                let next = list[pos];
-                let prev_end = prev.logical + u32::from(prev.len);
-                let prev_phys_end = prev.start + u32::from(prev.len);
-                if prev_end == next.logical
-                    && prev_phys_end == next.start
-                    && u32::from(prev.len) + u32::from(next.len) <= 32768
-                {
-                    list[pos - 1].len += next.len;
-                    for j in pos..(*count - 1) {
-                        list[j] = list[j + 1];
-                    }
-                    *count -= 1;
-                }
-            }
-            return Ok(phys);
-        }
-        // Coalesce with following extent if contiguous.
         if pos < *count {
-            let next = &mut list[pos];
-            if logical + 1 == next.logical && phys + 1 == next.start && next.len < 32768 {
-                next.logical = logical;
-                next.start = phys;
-                next.len += 1;
-                return Ok(phys);
-            }
+            limit = limit.min(list[pos].logical - logical);
         }
-        if *count >= 4 {
-            let _ = self.free_block(phys);
-            return Err(Error::NoSpace);
-        }
-        for j in (pos..*count).rev() {
-            list[j + 1] = list[j];
-        }
-        list[pos] = LeafExtent {
-            logical,
-            len: 1,
-            start: phys,
+        let (phys, len) = self.alloc_run(hint, limit)?;
+        // On failure the mutation guard quarantines the volume. Publish
+        // initialized blocks only, including holes in partial user writes.
+        self.zero_bytes(
+            self.block_address(phys)?,
+            len as usize * self.block_size as usize,
+        )?;
+        let merge_prev = hint == Some(phys);
+        let merged_len = if merge_prev {
+            len + u32::from(list[pos - 1].len)
+        } else {
+            len
         };
-        *count += 1;
-        Ok(phys)
+        let merge_next = pos < *count
+            && logical + len == list[pos].logical
+            && phys + len == list[pos].start
+            && merged_len + u32::from(list[pos].len) <= 32768;
+        if merge_prev {
+            list[pos - 1].len += len as u16;
+            if merge_next {
+                list[pos - 1].len += list[pos].len;
+                list.copy_within(pos + 1..*count, pos);
+                *count -= 1;
+            }
+        } else if merge_next {
+            list[pos].logical = logical;
+            list[pos].start = phys;
+            list[pos].len += len as u16;
+        } else {
+            if *count == list.len() {
+                for block in phys..phys + len {
+                    self.free_block(block)?;
+                }
+                return Err(Error::NoSpace);
+            }
+            list.copy_within(pos..*count, pos + 1);
+            list[pos] = LeafExtent {
+                logical,
+                len: len as u16,
+                start: phys,
+            };
+            *count += 1;
+        }
+        Ok((phys, len))
     }
 
     fn truncate_extents(
@@ -1342,7 +1346,7 @@ impl<B: BlockWrite> Ext4<B> {
         }
         let (mut list, mut count) = self.parse_leaf_extents(&dir.extents)?;
         let logical = dir.size / self.block_size;
-        let phys = self.ensure_logical_block(&mut list, &mut count, logical)?;
+        let (phys, _) = self.ensure_run(&mut list, &mut count, logical, 1)?;
         let base = self.block_address(phys)?;
         let mut hdr = [0u8; 8];
         put_le32(&mut hdr, 0, child_ino);
@@ -1450,9 +1454,10 @@ impl<B: BlockWrite> Ext4<B> {
             let pos = offset + done as u32;
             let logical = pos / self.block_size;
             let within = pos % self.block_size;
-            let step = (data.len() - done).min((self.block_size - within) as usize);
+            let wanted = end.div_ceil(self.block_size) - logical;
             let started = profile.now();
-            let phys = self.ensure_logical_block(&mut list, &mut count, logical)?;
+            let (phys, blocks) = self.ensure_run(&mut list, &mut count, logical, wanted)?;
+            let step = (data.len() - done).min((blocks * self.block_size - within) as usize);
             profile.finish(1, started);
             let started = profile.now();
             let base = self.block_address(phys)?;
@@ -1491,8 +1496,8 @@ impl<B: BlockWrite> Ext4<B> {
             return Err(Error::NoSpace);
         }
         let id = self.alloc_inode()?;
-        let block = match self.alloc_block(None) {
-            Ok(b) => b,
+        let block = match self.alloc_run(None, 1) {
+            Ok((b, _)) => b,
             Err(e) => {
                 let _ = self.free_inode(id);
                 return Err(e);
@@ -2066,6 +2071,20 @@ mod tests {
             );
             assert!(image.0.iter().all(|&b| b == 0xa5));
         }
+    }
+
+    #[test]
+    fn bitmap_run_respects_occupied_bits_and_search_bounds() {
+        let mut bits = [0xff; SECTOR];
+        bits[1] = 0;
+        bits[2] = 0b1000_1000;
+        assert_eq!(claim_bitmap_run(&mut bits, 10, 19, 32), Some((10, 9)));
+        assert_eq!(claim_bitmap_run(&mut bits, 10, 19, 32), None);
+        assert_eq!(claim_bitmap_run(&mut bits, 18, 24, 2), Some((20, 2)));
+        assert_eq!(&bits[1..3], &[0xfc, 0xbf]);
+        bits[SECTOR - 1] = 0x7f;
+        assert_eq!(claim_bitmap_run(&mut bits, 4000, 4095, 5), None);
+        assert_eq!(claim_bitmap_run(&mut bits, 4000, 4096, 5), Some((4095, 1)));
     }
 
     fn check_zeroing(bytes: &[u8]) {
