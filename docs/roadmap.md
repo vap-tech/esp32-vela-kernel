@@ -1,5 +1,46 @@
 # Roadmap
 
+## Текущий план, 28 ноября 2026
+
+Vela запускает внешние ELF с SD, поддерживает bulk IPC, динамические mount,
+потоки, пайпы и запись ext4. Профилирование файлового пути, восстановление
+через flash init и явная замена установленного ELF завершены в объёме
+проверок, описанных ниже. Обновление файла выполняется через `mv --replace`.
+
+Ближайший этап — совместимость отдельно собранных приложений с ОС.
+
+1. Определить версию пользовательского ABI и способ указания требований
+   приложения в ELF. Согласовать формат между SDK, сборкой и загрузчиком.
+2. Проверять совместимость до запуска процесса и выдавать понятную ошибку.
+   Явно определить поведение для существующих ELF без сведений о версии.
+3. Проверить на Tab5 запуск совместимого приложения и отказ несовместимому
+   через обычные пути запуска shell и init.
+
+После этого — развитие загружаемых сервисов с SD. Динамический mount и
+пример ramdev уже существуют. Следующий объём работ — согласовать загрузку
+сервиса через init, передачу прав, регистрацию endpoint и восстановление
+после выхода с действующей политикой супервизора.
+
+## Последующие направления
+
+- ext4 — восстановление после незавершённых изменений метаданных. Текущий
+  dirty marker и quarantine требуют offline e2fsck после сбоя. Замена ELF
+  при потере питания также остаётся в этих границах.
+- Cache и хранение — cached L1-DCache с явным обслуживанием DMA и Flash XIP.
+  Новые оптимизации файлового пути выбирать по конкретным измерениям.
+- Связность — ESP32-C6 или USB после выбора первого сетевого сценария.
+- Графика — фоновые изображения и дальнейшее развитие fbcon по потребностям
+  приложений.
+- Переносимость — board configs и отдельная проверка SoC backend для других
+  RISC-V плат.
+- Дополнительные гарантии ядерного стека перечислены в отдельном разделе ниже.
+
+## Журнал выполненных работ и измерений
+
+Датированные записи ниже сохраняют результаты и ограничения на момент
+проверки. Упомянутые в них «следующие шаги» относятся к истории соответствующего
+эксперимента. Актуальная очередь работ приведена в начале документа.
+
 ## Обновление установленного ELF, 28 ноября 2026
 
 `mv --replace /sd/bin/tool.new /sd/bin/tool.elf` заменяет существующий
@@ -50,8 +91,8 @@ NeedsRecovery до offline e2fsck. Marker переживает restart серв�
 
 Встроенный sdrecover в живом shell запускает writable USB export без ELF
 на SD. На хосте нужно размонтировать раздел, выполнить e2fsck и штатно eject.
-Автоматический repair не выполняется. После холодного boot с dirty SD shell
-не загрузится; до отдельного recovery boot нужен внешний кардридер.
+Автоматический repair не выполняется. На момент этой проверки холодный boot с dirty SD требовал внешнего
+кардридера. Позднее добавлен recovery из flash init, описанный выше.
 
 Host fault injection перебирает каждую секторную запись создания, усечения,
 дописывания, mkdir, unlink и обновления superblock, с отказом до изменения
@@ -847,7 +888,7 @@ FNV-1a в обоих случаях `1404242625`. Метаданные вход�
 - **Чистый userland SDK**: отделить «библиотеку приложений Vela» (`open`/`read`/`write`/`spawn`/alloc) от внутренностей ядра, чтобы писать программы под Vela было так же просто, как консольные утилиты под Linux.
 - **Связность (сеть / Wi-Fi / BLE / USB)** — если думать про реальное использование Tab5 как карманного компьютера: как только у ОС есть файловая система с записью, ввод-вывод, живые приложения и сеть (через ESP32-C6 на Tab5 или USB), устройство перестаёт быть «демо-стендом» и на нём реально можно что-то делать.
 
-### Приоритет на ближайшие шаги (максимум эффекта на единицу усилий)
+### Историческая очередь работ (выполнена)
 1. **Shared-memory bulk IPC** для загрузки ELF и других крупных передач.
 2. **Динамический `mount` в `sysd`** (чтобы драйверы реально могли жить на SD и появляться в `/dev`).
 3. **Унифицированные `stdin`/`stdout` и запись на SD**.
@@ -872,20 +913,12 @@ FNV-1a в обоих случаях `1404242625`. Метаданные вход�
 6. **LP Sentinel**: standalone RV32IMAC supervision firmware in LP SRAM (`0x50108000`) with heartbeat monitoring, diagnostic journal, and coordinated wake/sleep timers over the hardware mailbox.
 7. **Userspace services, writable ext4 & unified I/O**:
    - `sysd` serving `/proc`, `/sys`, `/dev` (`INA226` power, DVFS, display, Sentinel, I²C bus scans, `kbdled`, TRNG/CSPRNG) plus capability-gated dynamic `mount`/`umount` for loadable services (e.g. `/sd/bin/ramdev.elf`);
-   - `ext4fs` (PSRAM) mounting MBR ext4 (`/sd`) read/write (`open`/`read`/`write`/`mkdir`/`unlink`) over the 4-bit SDMMC IDMAC host driver;
+   - `ext4fs` (PSRAM) mounting MBR ext4 (`/sd`) read/write (`open`/`read`/`write`/`mkdir`/`unlink`/`rename`/`replace`) over the 4-bit SDMMC IDMAC host driver;
    - `console` (USB Serial/JTAG IRQ), `kbd` (Tab5 Keyboard over Ext.Port1 I²C + `GPIO50` IRQ), `fbcon` (PSRAM framebuffer console over MIPI-DSI/DW-GDMA with ANSI SGR and idle blanking);
    - unified capability-based `stdin`/`stdout` (`vela_user::io`) with pipes (`|`) and redirection (`>`) in `/sd/bin/shell.elf`, board-configured flash `init` (`boards/tab5/init.conf`), and standalone `/sd/bin/{cat,ls,uptime,wc,sdexport,ramdev}.elf`.
 
 8. **Service supervision & driver recovery**: `init` now restarts the bundled `fbcon` and `kbd` after exit. Each replacement keyboard instance binds GPIO50 and sends to the existing terminal endpoint. `init` also restarts `ext4fs`, whose new endpoint replaces the reserved `/sd` mount. A replacement `sysd` serves existing namespace handles and reconnects to the live SD service. Dynamic mounts of surviving drivers are restored with fresh send handles; unmounts and capability revocations discard their recovery entries.
 9. **Crash diagnostics, stack guards & userland SDK**: ELF initial stacks now have PMP-denied lower guard regions; U-mode fault reports include PID/TID, decoded cause, PC, fault address and stack bounds, retained in /proc/last_fault. THREAD_CREATE supports opt-in guarded stacks, used by init supervisor threads. HP kernel stacks have software boundary markers, pre-save SP checks and separate emergency stacks. M-mode overflow detection happens at trap boundaries. A minimal application SDK now lives in `src/sdk`, with an independent example workspace, path/cursor file API, stdin/stdout, owned PSRAM buffers and explicit-authority child launching. See `docs/sdk.md`. General child stream wiring, richer errors and independently versioned ABI compatibility remain future extensions.
-
-## Next
-
-Профилировать редирект и файловую запись. Измерения cat/wc и оставшиеся ограничения обработки данных приведены в начале документа. Ниже — последующие направления.
-
-1. **Display wallpapers & graphics**: keep the small `fbcon` image in SRAM and its framebuffer in PSRAM (618-cell startup render measured at 80 ms versus 2.54 s with the image in PSRAM). Supervisor stacks use guarded PSRAM allocations to preserve internal SRAM. Reuse the retained `vela_boot_and_display_assets/` pipeline for boot/background wallpapers alongside `fbcon`.
-2. **Cache, storage performance & connectivity**: evaluate cached `L1-DCache` mappings with explicit DMA cache maintenance, Flash XIP for larger images, and networking (ESP32-C6 co-processor or USB).
-3. **Portability**: board configs (`boards/<board>/init.conf`) and independently verified SoC boot/PAC/BSP backends for smaller RISC-V targets without SD cards (ESP32-C3, C5, C6, S31).
 
 ## Optional — stronger kernel stack guarantees
 
