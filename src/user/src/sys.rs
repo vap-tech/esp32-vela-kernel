@@ -303,3 +303,26 @@ pub fn monotonic_16m() -> u64 {
     u64::from(u32::from_le_bytes(data[12..16].try_into().unwrap()))
         | (u64::from(u32::from_le_bytes(data[16..20].try_into().unwrap())) << 32)
 }
+
+/// Resident escape hatch: the external sdexport ELF cannot be loaded from a
+/// quarantined filesystem. Repair itself remains an explicit host operation.
+pub fn recover_sd(display: u32) -> bool {
+    write(b"USB-C writable recovery export. Unmount and eject on host.\n");
+    if call(abi::SD_EXPORT, display, abi::SD_EXPORT_START_RW, 0, 0) != 0 {
+        write(b"sdrecover: export unavailable\n");
+        return false;
+    }
+    loop {
+        match call(abi::SD_EXPORT, display, abi::SD_EXPORT_POLL, 0, 0) {
+            0 => sleep_ticks(1),
+            1 => {
+                call(abi::YIELD, 0, 0, 0, 0);
+            }
+            abi::SD_EXPORT_EJECTED => return true,
+            _ => {
+                write(b"sdrecover: transport error\n");
+                return false;
+            }
+        }
+    }
+}

@@ -30,8 +30,8 @@ Mutations persist a dirty superblock marker before their first data/metadata
 write and clear it only after success. A failed mutation quarantines the volume;
 Vela requires offline e2fsck before mounting it again. This is failure detection,
 not journaling or rollback. A running shell can use the resident `sdrecover`
-command to export the card for host repair. Cold boot from a dirty system SD
-still requires an external card reader because shell itself lives on SD.
+command to export the card for host repair. When the shell cannot start,
+flash-resident init accepts the same command at its recovery prompt.
 
 ## Build and run
 
@@ -453,7 +453,7 @@ reading the `0x48xx_xxxx` bus alias), and renders the 80×22 ANSI console. Writi
 `echo off > /sys/display` stops scanout, disables backlight, releases the `InFlight`
 DMA hold, and returns the 2 MiB region to the 32 MiB pool.
 
-The local release snapshot of 2026-11-28 has a 262,276-byte SRAM payload
+The local release snapshot of 2026-11-28 has a 263,684-byte SRAM payload
 (including bundled service ELFs), a 1,728-byte SPM `.entry` and 41,328 bytes
 of kernel BSS. Build scripts report the sizes for each new image.
 
@@ -491,9 +491,13 @@ run /sd/bin/uptime.elf
 
 At boot, flash `init` reads the board policy compiled from `boards/tab5/init.conf`
 (checking `/sd/etc/init` first if present, falling back to `exec /sd/bin/shell.elf`).
-If `/sd/bin/shell.elf` is missing or unreadable, `init` prints an emergency alert
-explaining how to prepare the microSD card; otherwise it launches and supervises
-the shell, respawning it if it exits.
+If the boot target fails to load or spawn, `init` prints the error and retries
+once. A second failure opens `recovery> ` on the terminal. Enter `retry` to
+reread the boot policy or `sdrecover` to export the whole card over USB for
+writing. Restore the missing file on Linux, or unmount the partition before
+running offline e2fsck if repair is needed. Unmount and eject the USB disk
+when finished. On eject, init rereads the boot policy and starts the target.
+After a normal shell exit, init restarts it automatically.
 
 The ext4 reader supports 1–4 KiB blocks, regular files, extent trees and linear
 directories up to 1 MiB. It rejects volumes needing journal recovery,

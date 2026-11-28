@@ -30,13 +30,24 @@ struct Caps {
     display: u32,
 }
 
-fn load_and_run(caps: Caps, path: &[u8], arg: &[u8]) -> Result<(), ()> {
+fn load_and_run(caps: Caps, path: &[u8], arg: &[u8], error: &mut Buffer) -> Result<(), ()> {
     if arg.len() > abi::SPAWN_ARG_MAX {
+        error.append(b"argument too long");
         return Err(());
     }
     let mut response = Buffer::new();
     let Ok((mut arena, len)) = fs_load_arena(caps.vfs, path, abi::SPAWN_IMAGE_MAX, &mut response)
     else {
+        error.append(
+            response
+                .as_slice()
+                .get(1..)
+                .unwrap_or_default()
+                .trim_ascii_end(),
+        );
+        if error.is_empty() {
+            error.append(b"file load failed");
+        }
         return Err(());
     };
 
@@ -71,7 +82,13 @@ fn load_and_run(caps: Caps, path: &[u8], arg: &[u8]) -> Result<(), ()> {
         &raw const spawn_caps as u32,
     );
     let _ = arena.release();
-    if (pid as i32) < 0 { Err(()) } else { Ok(()) }
+    if (pid as i32) < 0 {
+        error.append(b"spawn errno ");
+        error.decimal(pid.wrapping_neg());
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 extern "C" fn supervise_fbcon(handle: u32) -> ! {
@@ -148,6 +165,60 @@ fn start_supervisor(entry: extern "C" fn(u32) -> !, supervisor: u32) {
     }
 }
 
+/// Only init receives terminal packets here: the foreground child has exited
+/// or failed to spawn. Keep partial commands across IPC packet boundaries.
+fn recovery_console(caps: Caps) {
+    sys::write(
+        b"[init] sdrecover exports the card over USB; retry reloads the boot target.\nrecovery> ",
+    );
+    let mut packet = Buffer::new();
+    let mut line = Buffer::new();
+    let mut invalid = false;
+    loop {
+        if !packet.receive(caps.input) {
+            sys::write(b"[init] input unavailable, retrying boot\n");
+            sys::sleep_ticks(150);
+            return;
+        }
+        for &byte in packet.as_slice() {
+            match byte {
+                b'\r' | b'\n' => {
+                    if line.is_empty() && !invalid {
+                        continue;
+                    }
+                    sys::write(b"\n");
+                    if !invalid {
+                        match line.as_slice() {
+                            b"retry" => return,
+                            b"sdrecover" => {
+                                if sys::recover_sd(caps.display) {
+                                    return;
+                                }
+                            }
+                            _ => sys::write(b"use sdrecover or retry\n"),
+                        }
+                    } else {
+                        sys::write(b"invalid command\n");
+                    }
+                    line.clear();
+                    invalid = false;
+                    sys::write(b"recovery> ");
+                }
+                8 | 127 if !invalid => {
+                    if line.pop() {
+                        sys::write(b"\x08 \x08");
+                    }
+                }
+                32..=126 if !invalid && line.len() < 16 => {
+                    line.push(byte);
+                    sys::write(core::slice::from_ref(&byte));
+                }
+                _ => invalid = true,
+            }
+        }
+    }
+}
+
 fn main(vfs: u32, input: u32, spawn: u32, display: u32, supervisor: u32, keyboard: u32) -> ! {
     start_supervisor(supervise_fbcon, supervisor);
     start_supervisor(supervise_kbd, keyboard);
@@ -176,27 +247,29 @@ fn main(vfs: u32, input: u32, spawn: u32, display: u32, supervisor: u32, keyboar
             target_arg = arg;
         }
 
-        let Some(path) = target_path else {
-            if !alerted {
-                sys::write(b"[init] ALERT: no exec target in board boot config\n");
-                alerted = true;
+        let mut error = Buffer::new();
+        if let Some(path) = target_path {
+            if load_and_run(caps, path, target_arg, &mut error).is_ok() {
+                alerted = false;
+                sys::write(b"[init] process exited, restarting...\n");
+                sys::sleep_ticks(50);
+                continue;
             }
-            sys::sleep_ticks(200);
-            continue;
-        };
-
-        if load_and_run(caps, path, target_arg).is_ok() {
-            alerted = false;
-            sys::write(b"[init] process exited, restarting...\n");
-            sys::sleep_ticks(50);
+            sys::write(b"[init] cannot start ");
+            sys::write(path);
+            sys::write(b": ");
+            sys::write(error.as_slice());
+            sys::write(b"\n");
         } else {
-            if !alerted {
-                sys::write(b"[init] ALERT: cannot load ");
-                sys::write(path);
-                sys::write(b" -- prepare media with /bin utilities (shell.elf, ls.elf, cat.elf)\n");
-                alerted = true;
-            }
+            sys::write(b"[init] no exec target in board boot config\n");
+        }
+
+        // Allow a transient mount/service startup race one automatic retry.
+        if alerted {
+            recovery_console(caps);
+        } else {
             sys::sleep_ticks(150);
         }
+        alerted = true;
     }
 }
