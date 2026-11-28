@@ -2,3 +2,6 @@
 name = "vela-kernel"
 version = "0.3.0"
 edition = "2024"
+
+[dependencies]
+vela-abi = { path = "../abi" }

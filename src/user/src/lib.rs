@@ -365,3 +365,10 @@ impl<const N: usize> TextBuf<N> {
         }
     }
 }
+
+// Retained by link.x even under LTO and stripping. Every userspace image links
+// this crate, including SDK applications. Host tests do not emit ELF metadata.
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(link_section = ".note.vela")]
+static VELA_ABI: vela_abi::executable::Note = vela_abi::executable::NOTE;

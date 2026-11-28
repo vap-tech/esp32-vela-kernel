@@ -3,6 +3,7 @@ PHDRS {
   code PT_LOAD FLAGS(5);
   data PT_LOAD FLAGS(6);
   dynamic PT_DYNAMIC FLAGS(6);
+  abi PT_NOTE FLAGS(4);
 }
 SECTIONS {
   . = 0;
@@ -11,6 +12,7 @@ SECTIONS {
     *(.text .text.*)
     *(.rodata .rodata.* .srodata .srodata.*)
   } :code
+  .note.vela : ALIGN(4) { KEEP(*(.note.vela)) } :code :abi
   .rela.dyn : { *(.rela.dyn .rela.*) } :code
   .dynsym : { *(.dynsym) } :code
   .dynstr : { *(.dynstr) } :code

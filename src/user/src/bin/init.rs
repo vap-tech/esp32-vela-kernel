@@ -83,6 +83,10 @@ fn load_and_run(caps: Caps, path: &[u8], arg: &[u8], error: &mut Buffer) -> Resu
     );
     let _ = arena.release();
     if (pid as i32) < 0 {
+        if pid.wrapping_neg() == vela_abi::executable::INCOMPATIBLE_ERRNO {
+            error.append(b"incompatible Vela ABI");
+            return Err(());
+        }
         error.append(b"spawn errno ");
         error.decimal(pid.wrapping_neg());
         Err(())

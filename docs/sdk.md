@@ -7,6 +7,31 @@ currently supports static PIE RV32IMAC executables, without libc or a global hea
 Its implementation reuses `vela-user` for IPC, allocation and syscall transport.
 Driver libraries stay behind that implementation dependency and are not re-exported.
 
+## Executable compatibility
+
+New applications carry a `.note.vela` ELF note in a PT_NOTE program header,
+retained by the shared linker script under LTO and symbol stripping. The owner
+is `VELA` including its terminating NUL, type is 1, and the descriptor contains
+little-endian u32 major and required minor versions. Current Vela ABI is 1.0.
+The definition lives in `vela-abi::executable`.
+
+The kernel accepts the same major and a required minor no greater than its own.
+Major changes break compatibility. Minor releases may add compatible APIs.
+This version covers the syscall and initial process entry contracts. File and
+service IPC protocols retain their existing contracts and need separate changes
+when those protocols evolve.
+
+The common ELF parser checks requirements before process creation or image
+allocation. Unsupported versions return `-ELIBBAD` (80), reported as
+`incompatible Vela ABI` by shell, init and SDK errors. Truncated notes and duplicate
+Vela requirements are rejected. Parsing uses program headers and supports
+stripped images without section headers.
+
+Existing ELF images without a Vela note remain accepted during migration.
+Their compatibility relies on the existing ABI remaining valid. The note is
+application metadata, which callers can edit or remove, and provides no
+authentication. An SDK Cargo package version does not select the executable ABI.
+
 ## Build the independent examples
 
 From the repository root, using the pinned Rust toolchain and installed

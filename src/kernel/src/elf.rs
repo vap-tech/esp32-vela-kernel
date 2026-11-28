@@ -6,6 +6,7 @@ pub const MAX_SEGMENTS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Header,
+    Abi,
     Unsupported,
     Bounds,
     Segment,
@@ -40,6 +41,32 @@ fn half(bytes: &[u8], offset: usize) -> Result<u16, Error> {
         .ok_or(Error::Bounds)?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
+// Unknown notes are skipped. Missing Vela notes retain legacy compatibility.
+// A malformed, duplicate or unsupported Vela requirement fails before allocation.
+fn check_abi_notes(mut bytes: &[u8], seen: &mut bool) -> Result<(), Error> {
+    use vela_abi::executable as abi;
+    while !bytes.is_empty() {
+        let namesz = word(bytes, 0)? as usize;
+        let descsz = word(bytes, 4)? as usize;
+        let kind = word(bytes, 8)?;
+        let padded = |n: usize| n.checked_add(3).map(|v| v & !3).ok_or(Error::Bounds);
+        let desc = 12usize.checked_add(padded(namesz)?).ok_or(Error::Bounds)?;
+        let end = desc.checked_add(padded(descsz)?).ok_or(Error::Bounds)?;
+        let note = bytes.get(..end).ok_or(Error::Bounds)?;
+        if note.get(12..12 + namesz) == Some(abi::NOTE_OWNER) && kind == abi::NOTE_TYPE {
+            if *seen || descsz != 8 {
+                return Err(Error::Abi);
+            }
+            *seen = true;
+            if word(note, desc)? != abi::MAJOR || word(note, desc + 4)? > abi::MINOR {
+                return Err(Error::Abi);
+            }
+        }
+        bytes = &bytes[end..];
+    }
+    Ok(())
+}
+
 impl<'a> Image<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() < 52 || bytes.get(..7) != Some(b"\x7fELF\x01\x01\x01") {
@@ -75,9 +102,17 @@ impl<'a> Image<'a> {
             segments: [Segment::default(); MAX_SEGMENTS],
             count: 0,
         };
+        let mut abi_seen = false;
         for i in 0..count {
             let p = offset + i * 32;
             let kind = word(bytes, p)?;
+            if kind == 4 {
+                let offset = word(bytes, p + 4)? as usize;
+                let size = word(bytes, p + 16)? as usize;
+                let end = offset.checked_add(size).ok_or(Error::Bounds)?;
+                check_abi_notes(bytes.get(offset..end).ok_or(Error::Bounds)?, &mut abi_seen)?;
+                continue;
+            }
             if kind == 2 && image.pic {
                 let header = (
                     word(bytes, p + 4)? as usize,
@@ -275,6 +310,7 @@ pub fn tile_pie_segment(vaddr: usize, size: usize) -> Result<([Region; 6], usize
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     fn executable() -> [u8; 88] {
         let mut b = [0; 88];
@@ -301,6 +337,52 @@ mod tests {
         }
         b
     }
+    fn noted_executable(major: u32, minor: u32) -> std::vec::Vec<u8> {
+        let mut b = std::vec![0; 148];
+        b[..88].copy_from_slice(&executable());
+        b[44..46].copy_from_slice(&2u16.to_le_bytes());
+        for (offset, value) in [(56, 116u32), (84, 4), (88, 120), (100, 28)] {
+            b[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (i, value) in vela_abi::executable::NOTE.0.into_iter().enumerate() {
+            b[120 + i * 4..124 + i * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        b[140..144].copy_from_slice(&major.to_le_bytes());
+        b[144..148].copy_from_slice(&minor.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn vela_abi_is_checked_through_program_headers() {
+        use vela_abi::executable as abi;
+        assert!(Image::parse(&executable()).is_ok()); // Existing unmarked ELF.
+        assert!(Image::parse(&noted_executable(abi::MAJOR, abi::MINOR)).is_ok());
+        for (major, minor) in [(abi::MAJOR + 1, 0), (abi::MAJOR, abi::MINOR + 1)] {
+            assert!(matches!(
+                Image::parse(&noted_executable(major, minor)),
+                Err(Error::Abi)
+            ));
+        }
+        // Section headers are absent, as in a stripped image.
+        let b = noted_executable(abi::MAJOR, abi::MINOR);
+        for len in 116..b.len() {
+            assert!(Image::parse(&b[..len]).is_err());
+        }
+        let mut duplicate = b.clone();
+        duplicate.extend_from_slice(&b[120..]);
+        duplicate[100..104].copy_from_slice(&56u32.to_le_bytes());
+        assert!(matches!(Image::parse(&duplicate), Err(Error::Abi)));
+        let mut malformed = b.clone();
+        malformed[124..128].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(Image::parse(&malformed), Err(Error::Abi)));
+        let mut overflow = b.clone();
+        overflow[120..124].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Image::parse(&overflow).is_err());
+        let mut unrelated = b;
+        unrelated[132] = b'X';
+        assert!(Image::parse(&unrelated).is_ok());
+    }
+
     #[test]
     fn relative_relocation_requires_private_writable_word_and_local_addend() {
         let mut bytes = [0u8; 64];

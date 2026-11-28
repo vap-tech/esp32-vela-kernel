@@ -20,6 +20,7 @@ pub enum Errno {
     Edeadlk = 35,
     Enosys = 38,
     Eoverflow = 75,
+    Elibbad = 80,
     Emsgsize = 90,
     Etimedout = 110,
     Ealready = 114,
@@ -56,6 +57,7 @@ mod tests {
             Errno::Edeadlk => 35,
             Errno::Enosys => 38,
             Errno::Eoverflow => 75,
+            Errno::Elibbad => 80,
             Errno::Emsgsize => 90,
             Errno::Etimedout => 110,
             Errno::Ealready => 114,
@@ -63,7 +65,7 @@ mod tests {
         }
     }
 
-    const ALL: [Errno; 20] = [
+    const ALL: [Errno; 21] = [
         Errno::Eperm,
         Errno::Enoent,
         Errno::Eio,
@@ -80,6 +82,7 @@ mod tests {
         Errno::Edeadlk,
         Errno::Enosys,
         Errno::Eoverflow,
+        Errno::Elibbad,
         Errno::Emsgsize,
         Errno::Etimedout,
         Errno::Ealready,

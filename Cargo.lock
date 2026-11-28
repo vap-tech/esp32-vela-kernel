@@ -124,6 +124,9 @@ dependencies = [
 [[package]]
 name = "vela-kernel"
 version = "0.3.0"
+dependencies = [
+ "vela-abi",
+]
 
 [[package]]
 name = "vela-lp"

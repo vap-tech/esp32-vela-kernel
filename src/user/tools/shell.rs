@@ -114,7 +114,13 @@ fn spawn_program(
     );
     let _ = arena.release();
     if (pid as i32) < 0 {
-        sys::write(b"run: ELF rejected or process slots exhausted\n");
+        sys::write(
+            if pid.wrapping_neg() == vela_abi::executable::INCOMPATIBLE_ERRNO {
+                b"run: incompatible Vela ABI\n"
+            } else {
+                b"run: ELF rejected or process slots exhausted\n"
+            },
+        );
         None
     } else {
         if background_driver {

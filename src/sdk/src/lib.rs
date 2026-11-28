@@ -30,6 +30,11 @@ impl Error {
             Self::IsDirectory => b"expected a regular file",
             Self::Overflow => b"file offset overflow",
             Self::Io => b"I/O failed",
+            Self::Kernel(code)
+                if code.wrapping_neg() == vela_abi::executable::INCOMPATIBLE_ERRNO =>
+            {
+                b"incompatible Vela ABI"
+            }
             Self::Kernel(_) => b"kernel operation failed",
         }
     }

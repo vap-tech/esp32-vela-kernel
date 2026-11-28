@@ -540,7 +540,10 @@ impl Runtime {
         code_class: MemoryClass,
         dma_driver: bool,
     ) -> Result<(LoadedElf, u32, u32), Errno> {
-        let image = vela_kernel::elf::Image::parse(bytes).map_err(|_| Errno::Enoexec)?;
+        let image = vela_kernel::elf::Image::parse(bytes).map_err(|error| match error {
+            vela_kernel::elf::Error::Abi => Errno::Elibbad,
+            _ => Errno::Enoexec,
+        })?;
         if code_class == MemoryClass::Psram {
             if !image.pic {
                 return Err(Errno::Enoexec);
