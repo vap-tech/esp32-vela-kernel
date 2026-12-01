@@ -302,6 +302,31 @@ extern "C" fn rust_main() -> ! {
         .start_loaded(ext4fs, [fs_request.raw(), storage.raw(), 0, 0, 0, 0], 1, 1)
         .unwrap();
 
+    for slot in 0..2 {
+        let (service_init, _, _) = runtime
+            .load_elf_in(
+                include_bytes!(concat!(env!("OUT_DIR"), "/service-init.elf")),
+                MemoryClass::Psram,
+                false,
+            )
+            .expect("service-init ELF");
+        let caps = &mut runtime.processes.slot_mut(service_init.slot).capabilities;
+        let vfs = caps
+            .install(Capability {
+                object: vfs_object,
+                rights: cap::SEND | cap::ADMIN | cap::PASS_ON_SPAWN,
+            })
+            .unwrap();
+        let spawn = caps
+            .install(Capability {
+                object: Object::Authority(Authority::ProcessSpawn),
+                rights: cap::EXECUTE,
+            })
+            .unwrap();
+        runtime
+            .start_loaded(service_init, [vfs.raw(), spawn.raw(), slot, 0, 0, 0], 1, 1)
+            .unwrap();
+    }
     let (revision, initial_pmp, _) = runtime.pmp_images[sysd.slot.index()].unwrap();
     assert!(unsafe { initial_pmp.activate_initial() }, "PMP readback");
     runtime.pmp_images[sysd.slot.index()] = Some((revision, initial_pmp, 1));

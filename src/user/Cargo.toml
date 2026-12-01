@@ -100,3 +100,9 @@ name = "vela-mv"
 path = "tools/mv.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "vela-service-init"
+path = "src/bin/service-init.rs"
+test = false
+bench = false

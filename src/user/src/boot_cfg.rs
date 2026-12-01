@@ -54,6 +54,29 @@ pub fn parse_runtime_init(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
+/// Parse one optional trusted service declaration.
+pub fn parse_service_config(bytes: &[u8]) -> Result<Option<(&[u8], &[u8])>, ()> {
+    if bytes.len() > 256 || bytes.contains(&0) {
+        return Err(());
+    }
+    let mut lines = bytes
+        .split(|&b| b == b'\n')
+        .map(|line| line.trim_ascii())
+        .filter(|line| !line.is_empty() && !line.starts_with(b"#"));
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    let (path, arg) = split_command(line.strip_prefix(b"service ").ok_or(())?.trim_ascii());
+    if !path.starts_with(b"/sd/")
+        || path.len() > vela_abi::fs::MAX_BULK_PATH
+        || arg.len() > vela_abi::syscall::SPAWN_ARG_MAX
+        || lines.next().is_some()
+    {
+        return Err(());
+    }
+    Ok(Some((path, arg)))
+}
+
 fn split_command(line: &[u8]) -> (&[u8], &[u8]) {
     let mut parts = line.splitn(2, |&b| b == b' ' || b == b'\t');
     let path = parts.next().unwrap_or_default();
@@ -64,6 +87,24 @@ fn split_command(line: &[u8]) -> (&[u8], &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_config_requires_one_explicit_sd_service() {
+        let path = b"/sd/bin/ramdev.elf".as_slice();
+        let arg = b"/dev/bootram".as_slice();
+        assert_eq!(
+            parse_service_config(b"# boot\nservice /sd/bin/ramdev.elf /dev/bootram\r\n"),
+            Ok(Some((path, arg)))
+        );
+        assert_eq!(parse_service_config(b"# disabled\n"), Ok(None));
+        for invalid in [
+            b"service /rom/a".as_slice(),
+            b"service /sd/a\nservice /sd/b",
+            &[b'x'; 257],
+        ] {
+            assert_eq!(parse_service_config(invalid), Err(()));
+        }
+    }
 
     #[test]
     fn parses_tab5_board_config() {

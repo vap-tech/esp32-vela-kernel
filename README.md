@@ -33,6 +33,23 @@ not journaling or rollback. A running shell can use the resident `sdrecover`
 command to export the card for host repair. When the shell cannot start,
 flash-resident init accepts the same command at its recovery prompt.
 
+## External service on Tab5
+
+The Flash supervisor reads optional declarations from `/sd/etc/service` and `/sd/etc/service2`, one service per file.
+For example, with `ramdev.elf` installed on the card:
+
+```text
+service /sd/bin/ramdev.elf /dev/bootram
+```
+
+The service registers its own mount and is restarted one second after exit.
+The supervisor reloads the config before each attempt. A running service
+continues until exit or reboot. The config accepts blank lines and comments
+within its 256-byte limit. An absent or empty file leaves the corresponding slot unused.
+The SD card and executable must be trusted because the service receives VFS
+SEND and ADMIN rights for dynamic mounts. Shell and built-in service recovery
+continue independently. Each supervisor uses one process and task slot. Two running external services leave limited headroom in the 16-task pool for pipelines.
+
 ## Build and run
 
 The build requires Rustup, Clang with RISC-V support, `espflash`
