@@ -1,16 +1,15 @@
-![Vela Microkernel](readme.svg)
-
 # Vela
 
-Bare-metal Rust microkernel, ESP32-P4 v1.3 / M5Stack Tab5.
-Dual-core HP0+HP1 SMP M-mode kernel; PMP-isolated U-mode `sysd`, `init`, `console`, `fbcon`, `kbd` and `ext4fs` services with full RV32F FPU + ESP32-P4 v1.3 PIE (`Xespv2p1`) context switching.
-100 Hz priority round robin, bounded process/thread pools, no global heap or async runtime.
-LP Sentinel independently observes HP heartbeats, keeps a diagnostic journal
-and delivers one-shot timer events through the hardware mailbox.
+![Vela boot screen with an orbital logo and a pixel-art crab](vela_boot_and_display_assets/vela_boot.png)
 
-Application development is documented in [the SDK guide](docs/sdk.md).
-`./scripts/build-app.sh` builds an independent `no_std` Rust example using only
-`vela-sdk`, ready to copy to microSD and run through shell, pipes or redirection.
+**A bare-metal Rust microkernel for the M5Stack Tab5 (ESP32-P4 rev 1.3).**
+
+[Build and flash](#build-and-run) · [Architecture](docs/architecture.md) · [Application SDK](docs/sdk.md) · [Roadmap](docs/roadmap.md)
+
+- **Kernel** — dual-core RISC-V SMP, PMP-isolated user processes, capability-based IPC and priority scheduling.
+- **On-device console** — Tab5 display and keyboard, ANSI text, wallpapers and USB Serial/JTAG.
+- **Applications** — launch static PIE ELF programs from microSD, use shell pipelines and write to ext4.
+- **Services** — built-in and SD-backed service supervision, dynamic mounts and an independent LP Sentinel.
 
 Sequential ext4 reads use delegated IPC bulk windows, with one data copy
 from private SD DMA SRAM into the client. Client requests of 64 KiB are
