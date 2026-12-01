@@ -10,7 +10,7 @@ pub use vela_abi::fs::{
 const BULK_CHUNK_MAX: usize = 64 * 1024;
 
 /// Mount a service endpoint (for which the caller holds `GRANT | SEND`) at `prefix`
-/// in `sysd`. Requires `CAP_ADMIN` on `vfs_handle`.
+/// in `sysd`. Requires VFS mount authority for this prefix.
 pub fn fs_mount(
     vfs_handle: u32,
     prefix: &[u8],
@@ -136,7 +136,7 @@ pub fn fs_mkdir(vfs_handle: u32, path: &[u8], response: &mut Buffer) -> Result<(
     fs_path_op(vfs_handle, OP_MKDIR, path, response)
 }
 
-/// Unmount `prefix` in `sysd`. Requires `CAP_ADMIN` on `vfs_handle`.
+/// Unmount `prefix` in `sysd`. Requires VFS mount authority for this prefix.
 pub fn fs_unmount(vfs_handle: u32, prefix: &[u8], response: &mut Buffer) -> Result<(), u8> {
     response.clear();
     if prefix.len() < 2

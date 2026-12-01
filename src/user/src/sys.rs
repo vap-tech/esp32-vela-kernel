@@ -106,12 +106,21 @@ pub fn ipc_call_cap(endpoint: u32, desc: &abi::IpcCapCall) -> i32 {
 /// Query `(caller_rights, has_attached_cap)` for an in-flight RPC call without
 /// allocating a capability slot.
 pub fn ipc_call_rights(token: u32) -> Result<(u32, bool), i32> {
+    query_call_rights(token, abi::IPC_ACCEPT_CAP_QUERY, &[])
+}
+
+/// Return mount privileges applicable to this exact prefix.
+pub fn ipc_mount_rights(token: u32, prefix: &[u8]) -> Result<(u32, bool), i32> {
+    query_call_rights(token, abi::IPC_QUERY_MOUNT_PATH, prefix)
+}
+
+fn query_call_rights(token: u32, mode: u32, prefix: &[u8]) -> Result<(u32, bool), i32> {
     let (rights, has_cap) = call6(
         abi::IPC_ACCEPT_CAP,
         token,
-        abi::IPC_ACCEPT_CAP_QUERY,
-        0,
-        0,
+        mode,
+        prefix.as_ptr() as u32,
+        prefix.len() as u32,
         0,
         0,
     );

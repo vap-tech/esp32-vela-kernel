@@ -248,7 +248,9 @@ pub fn grant(
     let source = processes.slot(owner).capabilities.get(handle, cap::GRANT)?;
     if rights == 0
         || rights & !source.rights != 0
-        || rights & (cap::CONTROL | cap::GRANT | cap::PASS_ON_SPAWN | cap::ADMIN) != 0
+        || rights
+            & (cap::CONTROL | cap::GRANT | cap::PASS_ON_SPAWN | cap::ADMIN | cap::MOUNT_SCOPED)
+            != 0
     {
         return Err(Errno::Eperm);
     }
@@ -585,7 +587,9 @@ pub fn prepare_ipc_cap(
     let source = processes.slot(owner).capabilities.get(handle, cap::GRANT)?;
     if rights == 0
         || rights & !source.rights != 0
-        || rights & (cap::CONTROL | cap::GRANT | cap::PASS_ON_SPAWN | cap::ADMIN) != 0
+        || rights
+            & (cap::CONTROL | cap::GRANT | cap::PASS_ON_SPAWN | cap::ADMIN | cap::MOUNT_SCOPED)
+            != 0
     {
         return Err(Errno::Eperm);
     }

@@ -17,6 +17,7 @@ use crate::{
 };
 
 const _: () = {
+    assert!(syscall::CAP_MOUNT_SCOPED == cap::MOUNT_SCOPED as u32);
     assert!(syscall::CAP_MOUNT_SD == cap::MOUNT_SD as u32);
     assert!(syscall::CAP_READ == cap::READ as u32);
     assert!(syscall::CAP_WRITE == cap::WRITE as u32);
@@ -317,6 +318,13 @@ impl Runtime {
             let mut handles = [0u32; syscall::SPAWN_CAPS_MAX];
             for (dst, cap_opt) in handles.iter_mut().zip(inherited) {
                 if let Some(capability) = cap_opt {
+                    if capability.rights & cap::MOUNT_SCOPED != 0 {
+                        let key = &mut self.processes.slot_mut(loaded.slot).mount_key;
+                        if arg_len == 0 || arg_len > key.len() || argument[..arg_len].contains(&0) {
+                            return Err(Errno::Einval);
+                        }
+                        key[..arg_len].copy_from_slice(&argument[..arg_len]);
+                    }
                     *dst = self
                         .processes
                         .slot_mut(loaded.slot)

@@ -45,8 +45,11 @@ The service registers its own mount and is restarted one second after exit.
 The supervisor reloads the config before each attempt. A running service
 continues until exit or reboot. The config accepts blank lines and comments
 within its 256-byte limit. An absent or empty file leaves the corresponding slot unused.
-The SD card and executable must be trusted because the service receives VFS
-SEND and ADMIN rights for dynamic mounts. Shell and built-in service recovery
+A canonical dynamic mount path as the service argument grants mount and unmount
+rights for that exact path. Other arguments grant ordinary VFS SEND only.
+The kernel retains the path at spawn. Keep the SD card, configuration and
+executables trusted: services can still write files through VFS, including
+configuration that the supervisor will read on restart. Shell and built-in service recovery
 continue independently. Each supervisor uses one process and task slot. Two running external services leave limited headroom in the 16-task pool for pipelines.
 
 ## Build and run

@@ -89,6 +89,7 @@ pub const CAP_PASS_ON_SPAWN: u32 = 512;
 /// Unforgeable administrative privilege on a service endpoint (e.g. `sysd` mount/unmount).
 pub const CAP_ADMIN: u32 = 1024;
 pub const CAP_MOUNT_SD: u32 = 2048;
+pub const CAP_MOUNT_SCOPED: u32 = 4096;
 
 pub const IPC_CALL: u32 = 20; // a0=endpoint handle (SEND), a1=req, a2=len, a3=reply buf, a4=cap, a5=timeout ticks
 pub const IPC_REPLY: u32 = 21; // a0=single-use reply token, a1=buffer, a2=len
@@ -260,6 +261,9 @@ pub const SYSD_LOAD_ENDPOINT: u32 = 58; // a0=slot, zero result means empty
 pub const SYSD_RECOVERY_SLOTS: usize = 7;
 pub const SYSD_KEY_BYTES: usize = 32;
 pub const IPC_ACCEPT_CAP_QUERY: u32 = 1;
+/// Query call metadata, retaining CAP_MOUNT_SCOPED only for an exact match
+/// with the calling process's spawn-time key (a2=path, a3=length).
+pub const IPC_QUERY_MOUNT_PATH: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

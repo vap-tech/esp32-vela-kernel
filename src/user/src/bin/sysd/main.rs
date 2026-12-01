@@ -393,7 +393,7 @@ fn handle_mount(
     cache: &mut SnapshotCache,
     response: &mut Buffer,
 ) {
-    let Ok((rights, has_cap)) = usys::ipc_call_rights(pending_token) else {
+    let Ok((rights, has_cap)) = usys::ipc_mount_rights(pending_token, prefix) else {
         response.push(fs_abi::STATUS_ERR);
         response.append(b"sysd: mount call invalid\n");
         return;
@@ -401,7 +401,8 @@ fn handle_mount(
     let allowed = if prefix == b"/sd" {
         rights & abi::CAP_MOUNT_SD != 0
     } else {
-        rights & abi::CAP_ADMIN != 0 && mount::is_valid_dynamic_prefix(prefix)
+        rights & (abi::CAP_ADMIN | abi::CAP_MOUNT_SCOPED) != 0
+            && mount::is_valid_dynamic_prefix(prefix)
     };
     if !allowed || !has_cap {
         response.push(fs_abi::STATUS_ERR);
@@ -444,12 +445,12 @@ fn handle_unmount(
     cache: &mut SnapshotCache,
     response: &mut Buffer,
 ) {
-    let Ok((rights, _)) = usys::ipc_call_rights(pending_token) else {
+    let Ok((rights, _)) = usys::ipc_mount_rights(pending_token, prefix) else {
         response.push(fs_abi::STATUS_ERR);
         response.append(b"sysd: unmount call invalid\n");
         return;
     };
-    if rights & abi::CAP_ADMIN == 0 {
+    if rights & (abi::CAP_ADMIN | abi::CAP_MOUNT_SCOPED) == 0 {
         response.push(fs_abi::STATUS_ERR);
         response.append(b"sysd: unmount permission denied\n");
         return;

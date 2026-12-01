@@ -11,9 +11,9 @@
 //! - `OP_READ_BULK`: `[4, offset: u32 LE, max_len: u32 LE, path..]` via `IPC_CALL_BULK`
 //!                   (`IPC_BULK_WRITE`) -> `[STATUS_OK, bytes_read: u32 LE]`
 //! - `OP_MOUNT`:     `[5, prefix..]` via `IPC_CALL_CAP` attaching `(endpoint, CAP_SEND)`
-//!                   (requires `CAP_ADMIN` on the `sysd` VFS handle) -> `[STATUS_OK]`
+//!                   (requires mount authority for the prefix) -> `[STATUS_OK]`
 //! - `OP_UNMOUNT`:   `[6, prefix..]` via `IPC_CALL`
-//!                   (requires `CAP_ADMIN` on the `sysd` VFS handle) -> `[STATUS_OK]`
+//!                   (requires mount authority for the prefix) -> `[STATUS_OK]`
 //! - `OP_WRITE_BULK`: `[7, offset: u32 LE, len: u32 LE, path..]` via `IPC_CALL_BULK`
 //!                   (`IPC_BULK_READ`) -> `[STATUS_OK, bytes_written: u32 LE]`
 //! - `OP_UNLINK`:    `[8, path..]` via `IPC_CALL` -> `[STATUS_OK]` (file or empty dir)

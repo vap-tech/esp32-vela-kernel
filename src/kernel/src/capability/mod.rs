@@ -21,6 +21,8 @@ pub const PASS_ON_SPAWN: u16 = 512;
 pub const ADMIN: u16 = 1024;
 /// Register the board storage endpoint at the reserved /sd mount.
 pub const MOUNT_SD: u16 = 2048;
+/// Dynamic mount limited to the exact key assigned at process creation.
+pub const MOUNT_SCOPED: u16 = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Authority {
     ProcessSpawn,

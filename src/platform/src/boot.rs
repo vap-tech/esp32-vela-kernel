@@ -314,7 +314,7 @@ extern "C" fn rust_main() -> ! {
         let vfs = caps
             .install(Capability {
                 object: vfs_object,
-                rights: cap::SEND | cap::ADMIN | cap::PASS_ON_SPAWN,
+                rights: cap::SEND | cap::MOUNT_SCOPED | cap::PASS_ON_SPAWN,
             })
             .unwrap();
         let spawn = caps

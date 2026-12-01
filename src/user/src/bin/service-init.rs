@@ -16,7 +16,14 @@ fn run(vfs: u32, spawn: u32, path: &[u8], arg: &[u8], reply: &mut Buffer) -> Res
     caps.count = 1;
     caps.caps[0] = SpawnCap {
         handle: vfs,
-        rights: abi::CAP_SEND | abi::CAP_ADMIN,
+        rights: if vela_user::mount::is_valid_dynamic_prefix(arg)
+            && arg.len() <= vela_user::mount::MAX_PREFIX
+            && !arg.ends_with(b"/")
+        {
+            abi::CAP_SEND | abi::CAP_MOUNT_SCOPED
+        } else {
+            abi::CAP_SEND
+        },
     };
     let (pid, _) = sys::call6(
         abi::SPAWN_IMAGE_WAIT,

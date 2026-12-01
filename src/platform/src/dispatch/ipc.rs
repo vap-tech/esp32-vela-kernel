@@ -390,6 +390,28 @@ impl Runtime {
                 frame.set_return2(u32::from(has_cap));
                 Ok(u32::from(caller_rights))
             }
+            syscall::IPC_QUERY_MOUNT_PATH => {
+                let (mut rights, attached) = self.calls.query_meta(token, server)?;
+                if rights & vela_kernel::capability::MOUNT_SCOPED != 0 {
+                    let mut key = [0; vela_kernel::process::RECOVERY_KEY_BYTES];
+                    let len = args.a3 as usize;
+                    let (client, _) = self.calls.lookup_for_reply(token)?;
+                    let owner = self.scheduler.task(client).process;
+                    let matches = if let Some(path) = key.get_mut(..len) {
+                        copy_from_user(self.memory(), args.a2 as usize, path)?;
+                        !path.is_empty()
+                            && !path.contains(&0)
+                            && key == self.processes.slot(owner).mount_key
+                    } else {
+                        false
+                    };
+                    if !matches {
+                        rights &= !vela_kernel::capability::MOUNT_SCOPED;
+                    }
+                }
+                frame.set_return2(u32::from(attached));
+                Ok(u32::from(rights))
+            }
             _ => Err(Errno::Einval),
         }
     }
