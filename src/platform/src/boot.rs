@@ -120,6 +120,7 @@ extern "C" fn rust_main() -> ! {
         core::ptr::addr_of_mut!((*ptr).events).write(events);
         core::ptr::addr_of_mut!((*ptr).dma).write(dma);
         core::ptr::addr_of_mut!((*ptr).sentinel).write(SentinelClient::new());
+        core::ptr::addr_of_mut!((*ptr).audio).write(board::audio::Audio::new());
         core::ptr::addr_of_mut!((*ptr).display).write(DisplayControl::new());
         core::ptr::addr_of_mut!((*ptr).usb_storage).write(soc::usb_storage::UsbStorage::new());
         core::ptr::addr_of_mut!((*ptr).sd_export_buffer).write(None);

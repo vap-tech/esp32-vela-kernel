@@ -147,6 +147,8 @@ extern "C" fn rust_trap(frame: &mut arch::TrapFrame) -> *const arch::TrapFrame {
             runtime.complete_dma(false);
         }
         runtime.display.tick();
+        // SAFETY: HP0 owns the board audio path under the runtime lock.
+        unsafe { runtime.audio.tick(uptime.raw()) };
         runtime.sentinel.tick(uptime);
         runtime.scheduler.tick(uptime, &mut runtime.calls);
         runtime.notify_remote_hart(true);

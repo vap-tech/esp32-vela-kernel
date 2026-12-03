@@ -376,6 +376,10 @@ fn render_streams(out: &mut TextBuf<2048>) -> u8 {
     out.decimal(underruns);
     out.append(b" dma_errors=");
     out.decimal(dma_errors);
+    out.append(b" dma_enabled=");
+    out.decimal((scan_state >> 1) & 1);
+    out.append(b" last_dma_error=");
+    out.hex32(scan_state >> 16);
     out.append(b"\ngdma_ahb_ch1 completed=");
     out.decimal(gdma_done);
     out.append(b" bytes=");

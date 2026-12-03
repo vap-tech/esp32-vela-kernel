@@ -3,7 +3,7 @@
 use vela_abi::{fs as fs_abi, syscall as abi};
 use vela_user::{TextBuf, ina226, sys, word_le};
 
-pub const ENTRIES: &[&[u8]] = &[b"power", b"freq", b"display", b"sentinel"];
+pub const ENTRIES: &[&[u8]] = &[b"power", b"freq", b"display", b"audio", b"sentinel"];
 pub const SENTINEL_ENTRIES: &[&[u8]] = &[b"status", b"log", b"sleep"];
 
 #[derive(Clone, Copy)]
@@ -18,6 +18,23 @@ pub fn read(rel: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) -> u8 {
         b"power" => render_power(caps.i2c_system, out),
         b"freq" => freq_op(abi::FREQ_MODE_QUERY, caps.sentinel, out),
         b"display" => render_display(out),
+        b"audio" => {
+            let status = sys::call(abi::AUDIO_PROBE, abi::AUDIO_STATUS, 0, 0, 0);
+            if (status as i32) < 0 {
+                out.append(b"audio unavailable\n");
+                return fs_abi::STATUS_ERR;
+            }
+            out.append(b"active=");
+            out.decimal((status >> 16) & 1);
+            out.append(b" dma_flags=");
+            out.decimal(status & 0x3f);
+            out.append(b" pin_edges=");
+            out.decimal((status >> 8) & 15);
+            out.append(b" stop_error=");
+            out.decimal((status >> 17) & 1);
+            out.push(b'\n');
+            fs_abi::STATUS_OK
+        }
         b"sentinel/status" => render_sentinel_status(caps.sentinel, out),
         b"sentinel/log" => render_sentinel_log(caps.sentinel, out),
         b"sentinel/sleep" => {
@@ -45,6 +62,21 @@ pub fn write(rel: &[u8], data: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) ->
                 }
             };
             freq_op(mode, caps.sentinel, out)
+        }
+        b"audio" if text == b"tone" => {
+            let status = sys::call(abi::AUDIO_PROBE, abi::AUDIO_TONE, 0, 0, 0);
+            if status == 0 {
+                fs_abi::STATUS_OK
+            } else {
+                out.append(b"audio tone failed: errno ");
+                out.decimal(status.wrapping_neg());
+                out.push(b'\n');
+                fs_abi::STATUS_ERR
+            }
+        }
+        b"audio" => {
+            out.append(b"sys/audio: expected tone\n");
+            fs_abi::STATUS_ERR
         }
         b"display" => write_display(text, caps.display, out),
         b"sentinel/sleep" => write_sentinel_sleep(text, caps.sentinel, out),

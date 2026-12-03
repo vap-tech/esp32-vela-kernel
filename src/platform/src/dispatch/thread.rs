@@ -716,7 +716,10 @@ impl Runtime {
                 let scan = self.display.telemetry();
                 let dma_bytes = self.dma.bytes(DMA_CH_GDMA_AHB_CH1);
                 let words = [
-                    (u32::from(scan.mode) << 8) | u32::from(scan.running),
+                    (scan.last_dma_error << 16)
+                        | (u32::from(scan.mode) << 8)
+                        | (u32::from(scan.channel_enabled) << 1)
+                        | u32::from(scan.running),
                     scan.frames,
                     scan.underruns,
                     scan.dma_errors,

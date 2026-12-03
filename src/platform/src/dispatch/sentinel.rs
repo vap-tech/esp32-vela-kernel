@@ -89,7 +89,11 @@ impl Runtime {
         // Sleep preparation requires all active DMA channels (GDMA-AHB CH1 and
         // DW-GDMA CH0 scanout) and the MIPI-DSI display pipeline to be stopped,
         // and no unconsumed IRQ/Event notification pending in EventTable.
-        if sleep && (self.display.is_active() || self.dma.any_active() || self.events.any_pending())
+        if sleep
+            && (self.display.is_active()
+                || self.audio.active()
+                || self.dma.any_active()
+                || self.events.any_pending())
         {
             return Err(Errno::Ebusy);
         }

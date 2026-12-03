@@ -74,6 +74,7 @@ pub struct Runtime {
     /// indexed by `ThreadSlot` and 16-byte aligned in internal L2MEM SRAM.
     pub ext_contexts: [arch::ExtendedContext; TASKS],
     pub processes: Processes,
+    pub audio: crate::board::audio::Audio,
     pub sysd_pid: Option<Pid>,
     pub sd_endpoint: Option<Object>,
     pub ext4_pid: Option<Pid>,
@@ -304,14 +305,15 @@ impl Runtime {
             self.scheduler.nearest_deadline(),
             self.sentinel.next_deadline(),
             self.scheduler.next_load_sample_at(),
-            self.display.is_active(),
+            self.display.is_active() || self.audio.active(),
             self.dma.any_active() || hp1_busy,
             MAX_TICKLESS_TICKS,
         );
         // Downshift to 40 MHz XTAL during tickless sleep (`sleep_ticks >= 2` or
         // coordinated `PREPARE_SLEEP`) when in Auto or Pin40Mhz mode, HP1 is also
         // idle, and no high-bandwidth peripheral is active.
-        let can_downshift = !self.display.is_active()
+        let can_downshift = !self.audio.active()
+            && !self.display.is_active()
             && !self.dma.any_active()
             && !hp1_busy
             && matches!(self.freq_mode, FreqMode::Auto | FreqMode::Pin40Mhz)

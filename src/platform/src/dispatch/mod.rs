@@ -94,6 +94,14 @@ impl Runtime {
             syscall::IRQ_ACK => self.sys_irq_ack(current, args),
             syscall::IRQ_BIND => self.sys_irq_bind(current, args),
             syscall::IRQ_UNBIND => self.sys_irq_unbind(current, args, switch),
+            syscall::AUDIO_PROBE => {
+                if self.sysd_pid != Some(self.processes.slot(current).id) {
+                    Err(Errno::Eperm)
+                } else {
+                    // SAFETY: dispatch holds the runtime lock with local IRQs masked.
+                    unsafe { self.audio.command(args.a0, self.scheduler.uptime().raw()) }
+                }
+            }
             syscall::I2C_TRANSFER => self.sys_i2c_transfer(current, args),
             syscall::CLOCK_CONTROL => self.sys_clock_control(current, args, frame),
             syscall::CONSOLE_READ => self.sys_console_read(current, args),

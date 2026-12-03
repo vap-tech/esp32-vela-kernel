@@ -1,4 +1,5 @@
 pub const NAME: &str = "M5Stack Tab5";
+pub mod audio;
 pub mod images;
 mod st7121;
 

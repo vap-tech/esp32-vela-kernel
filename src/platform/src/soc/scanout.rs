@@ -21,6 +21,8 @@ const HEIGHT: usize = 1280;
 pub const ICON: usize = 64;
 const FRAME_DONE: u32 = 2;
 const ERRORS: u32 = 0x3fe0;
+const INVALID_LLI: u32 = 1 << 13;
+const RESUME: usize = DMA + 0x148;
 const VALID: u32 = 1 << 31;
 const SLOTS: usize = 4;
 const PER_FRAME: usize = 3;
@@ -66,6 +68,8 @@ pub struct StreamTelemetry {
     pub frames: u32,
     pub underruns: u32,
     pub dma_errors: u32,
+    pub last_dma_error: u32,
+    pub channel_enabled: bool,
     pub fifo_level: u32,
 }
 
@@ -75,6 +79,7 @@ pub struct Scanout {
     frames: u32,
     underruns: u32,
     dma_errors: u32,
+    last_dma_error: u32,
     running: bool,
 }
 
@@ -99,6 +104,7 @@ impl Scanout {
             frames: 0,
             underruns: 0,
             dma_errors: 0,
+            last_dma_error: 0,
             running: false,
         }
     }
@@ -127,6 +133,8 @@ impl Scanout {
             frames: self.frames,
             underruns: self.underruns,
             dma_errors: self.dma_errors,
+            last_dma_error: self.last_dma_error,
+            channel_enabled: self.running && unsafe { reg(DMA + 0x18) & 1 != 0 },
             fifo_level,
         }
     }
@@ -162,7 +170,14 @@ impl Scanout {
                 let err = reg(DMA + 0x188) & ERRORS;
                 if err != 0 {
                     self.dma_errors = self.dma_errors.saturating_add(1);
+                    self.last_dma_error = err;
                     put(DMA + 0x198, err);
+                    if err == INVALID_LLI {
+                        // P4 v1.3 TRM 5.5.5: the channel waits for a block
+                        // resume request after fetching an invalid LLI.
+                        barrier();
+                        put(RESUME, 1);
+                    }
                 }
             }
             barrier();
@@ -191,6 +206,7 @@ impl Scanout {
     pub unsafe fn clear_underrun(&mut self) {
         self.underruns = 0;
         self.dma_errors = 0;
+        self.last_dma_error = 0;
         unsafe {
             put(BRIDGE + 0x54, 1);
             put(DMA + 0x198, ERRORS);
@@ -331,6 +347,7 @@ impl Scanout {
             self.frames = 0;
             self.underruns = 0;
             self.dma_errors = 0;
+            self.last_dma_error = 0;
             self.running = true;
             put(BRIDGE + 0x30, 1280 << 16 | 1524);
             put(BRIDGE + 0x34, 20 << 16 | 24);

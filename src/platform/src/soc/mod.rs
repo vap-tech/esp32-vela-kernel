@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod clock;
 pub mod console;
 pub mod display_io;
