@@ -2,14 +2,41 @@
 
 ![Vela boot screen with an orbital logo and a pixel-art crab](vela_boot_and_display_assets/vela_boot.png)
 
-**A bare-metal Rust microkernel for the M5Stack Tab5 (ESP32-P4 rev 1.3).**
+**A bare-metal Rust microkernel for the M5Stack Tab5 (ESP32-P4 rev 1.3), with local AI and audio in userspace.**
 
-[Build and flash](#build-and-run) · [Architecture](docs/architecture.md) · [Application SDK](docs/sdk.md) · [Roadmap](docs/roadmap.md)
+[On-device AI and audio](#on-device-ai-and-audio) · [Build and flash](#build-and-run) · [Architecture](docs/architecture.md) · [Application SDK](docs/sdk.md) · [Roadmap](docs/roadmap.md)
 
 - **Kernel** — dual-core RISC-V SMP, PMP-isolated user processes, capability-based IPC and priority scheduling.
 - **On-device console** — Tab5 display and keyboard, ANSI text, wallpapers and USB Serial/JTAG.
 - **Applications** — launch static PIE ELF programs from microSD, use shell pipelines and write to ext4.
+- **On-device AI** — train models on a PC, load weights from microSD and run inference or generate music on Tab5.
 - **Services** — built-in and SD-backed service supervision, dynamic mounts and an independent LP Sentinel.
+
+## On-device AI and audio
+
+Vela runs models locally in isolated Rust applications. The file service reads
+model weights from microSD, and the SDK provides PSRAM for work buffers and
+PCM output through the built-in Tab5 speaker.
+
+| Example | What runs on Tab5 |
+| --- | --- |
+| [Neural voice activity detection](examples/vad/README.md) | A fixed-point 8 → 12 → 1 neural network classifies 20 ms frames of mono PCM as speech or silence. All 325 frame decisions matched Linux on the test recording. Input currently comes from a recording on SD. |
+| [MIDI generation and playback](examples/melody/README.md) | A 5 KiB statistical model trained on 908 melodies generates notes and rhythm. The player can synthesize and play the result directly from the weights, or play a prepared WAV. Both paths delivered 23.5 seconds of PCM on Tab5, and playback through the built-in speaker was confirmed. |
+| [Digit classification](examples/digits/README.md) | An integer perceptron reads a separate weight file and classifies seven-segment digit patterns. |
+
+Build and copy the applications and model files to microSD using the linked
+example guides. From the Vela shell:
+
+```text
+run /sd/bin/vela-vad.elf /sd/bin/vad-demo.pcm
+run /sd/bin/vela-play.elf model 42
+run /sd/bin/vela-play.elf /sd/bin/melody-42.wav
+```
+
+The player uses ABI 1.1 and streams mono PCM16LE at 16 kHz over I²S to the
+ES8388 codec. Read `/sys/audio` to see how many frames the last stream drained.
+
+## microSD storage
 
 Sequential ext4 reads use delegated IPC bulk windows, with one data copy
 from private SD DMA SRAM into the client. Client requests of 64 KiB are
@@ -97,6 +124,7 @@ Everything in userspace shares one File IPC protocol (`OP_READ`, `OP_LIST`, `OP_
 | `/sys/power` | R | Live Tab5 `INA226` (`0x41`, `5 mΩ` shunt on `GPIO31`/`GPIO32`) 2S battery-rail voltage, shunt voltage, current, power and USB/battery supply state. |
 | `/sys/freq` | R/W | Query or set HP0 DVFS operating-point policy (`echo auto\|40\|180 > /sys/freq`; `40` returns busy while display or DMA is active). |
 | `/sys/display` | R/W | Read display flags (`blanked`, `sd_export`) or control scanout/backlight (`echo off > /sys/display`, `echo 0..255 > /sys/display`). |
+| `/sys/audio` | R/W | Read PCM stream and codec diagnostics. Write `tone` to play a test tone through the built-in speaker. |
 | `/sys/sentinel/status`, `/sys/sentinel/log` | R | Read LP Sentinel heartbeat state/age/counters and bounded LP diagnostic journal. |
 | `/sys/sentinel/sleep` | W | Coordinated heartbeat-paused sleep window (`echo <1..60000> > /sys/sentinel/sleep`; requires display/DMA off). |
 | `/dev/i2c-0`, `/dev/i2c-1` | R | Address-only I²C bus scan (system bus `GPIO31`/`GPIO32`, Ext.Port1 `GPIO0`/`GPIO1`; Tab5 Keyboard answers at `0x6d` on bus 1). |
