@@ -64,8 +64,12 @@ impl Score {
         }
     }
 
+    pub fn pcm_len(&self) -> usize {
+        2 * samples_at(self.ticks)
+    }
+
     pub fn wav_len(&self) -> usize {
-        HEADER + 2 * samples_at(self.ticks)
+        HEADER + self.pcm_len()
     }
 
     pub fn render_wav(&self, out: &mut [u8]) -> Option<()> {
@@ -83,11 +87,18 @@ impl Score {
         out[32..36].copy_from_slice(&[2, 0, 16, 0]); // Block size and bit depth.
         out[36..40].copy_from_slice(b"data");
         out[40..44].copy_from_slice(&data_len.to_le_bytes());
-        out[HEADER..].fill(0);
+        self.render_pcm(&mut out[HEADER..])
+    }
+
+    pub fn render_pcm(&self, out: &mut [u8]) -> Option<()> {
+        if out.len() != self.pcm_len() {
+            return None;
+        }
+        out.fill(0);
 
         for note in &self.notes[..self.count] {
-            let start = HEADER + 2 * samples_at(note.start);
-            let end = HEADER + 2 * samples_at(note.end);
+            let start = 2 * samples_at(note.start);
+            let end = 2 * samples_at(note.end);
             let step = phase_step(note.pitch);
             let length = (end - start) / 2;
             let mut phase = 0u32;

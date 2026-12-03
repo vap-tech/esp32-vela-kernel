@@ -20,6 +20,83 @@ struct Aligned([u32; 16]);
 static mut TONE: Aligned = Aligned([0; 16]);
 static mut DESCRIPTOR: Aligned = Aligned([0; 16]);
 
+pub const SLOTS: usize = 4;
+pub const PCM_BYTES: usize = vela_abi::syscall::AUDIO_PCM_BYTES;
+const FRAMES: usize = PCM_BYTES / 2;
+
+// Keep the ring in the linker DMA reservation, away from the pool of
+// aligned SRAM allocations used for runnable userspace services.
+unsafe extern "C" {
+    static _audio_pcm: u8;
+    static _audio_ring: u8;
+}
+
+const _: () = assert!(SLOTS == 4 && FRAMES * 4 == 2048);
+
+fn descriptor_at(slot: usize) -> usize {
+    (&raw const _audio_ring as usize) + slot * core::mem::size_of::<Aligned>()
+}
+
+/// # Safety
+/// Slot is CPU-owned, confirmed by GDMA writeback or before starting the ring.
+/// PCM must contain 1..=FRAMES complete mono samples.
+pub unsafe fn enqueue(slot: usize, pcm: &[u8], last: bool) {
+    let descriptor = descriptor_at(slot);
+    let data = (&raw const _audio_pcm as usize) + slot * FRAMES * 4;
+    unsafe {
+        for (i, sample) in pcm.chunks_exact(2).enumerate() {
+            let word = u32::from(u16::from_le_bytes([sample[0], sample[1]]));
+            write(data + DIRECT + 4 * i, word | (word << 16));
+        }
+        let next = if last {
+            0
+        } else {
+            descriptor_at((slot + 1) % SLOTS) as u32
+        };
+        write(descriptor + DIRECT + 4, data as u32);
+        write(descriptor + DIRECT + 8, next);
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+        let bytes = 2 * pcm.len() as u32;
+        write(
+            descriptor + DIRECT,
+            (1 << 31) | (1 << 30) | (bytes << 12) | bytes,
+        );
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+    }
+}
+
+/// # Safety
+/// Ring storage belongs exclusively to this channel. Call before any enqueue.
+pub unsafe fn reset_ring() {
+    for slot in 0..SLOTS {
+        unsafe { write(descriptor_at(slot) + DIRECT, 0) };
+    }
+}
+
+/// # Safety
+/// Caller owns audio TX0 and has primed the ring while the DMA read silence.
+pub unsafe fn start_ring() -> bool {
+    unsafe {
+        write(DMA + 0xe0, 1);
+        if !wait_mask(DMA + 0xe0, 8, 8) {
+            return false;
+        }
+        write(DMA + 0xd0, 1);
+        write(DMA + 0xd0, DMA_CONF | (1 << 2)); // Clear descriptor OWN on completion.
+        write(DMA + 0x3c, u32::MAX);
+        write(DMA + 0x3b8, descriptor_at(0) as u32);
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+        write(DMA + 0xe0, 2);
+    }
+    true
+}
+
+/// # Safety
+/// Caller owns the ring. Read the DMA writeback via its uncached CPU alias.
+pub unsafe fn released(slot: usize) -> bool {
+    unsafe { read(descriptor_at(slot) + DIRECT) & (1 << 31) == 0 }
+}
+
 unsafe fn modify(addr: usize, clear: u32, set: u32) {
     unsafe { write(addr, (read(addr) & !clear) | set) };
 }
@@ -28,11 +105,11 @@ unsafe fn wait_mask(addr: usize, mask: u32, desired: u32) -> bool {
     (0..4096).any(|_| unsafe { read(addr) } & mask == desired)
 }
 
-/// Start a quiet 1 kHz PCM16 tone on both channels at 16 kHz.
+/// Start clocks using a cyclic buffer containing either the test tone or silence.
 /// # Safety
 /// Caller owns I2S1, GPIO26/27/29/30, AHB GDMA TX0, and DMA buffers under the runtime lock.
 /// Called with interrupts masked. Amplifier disabled until clocks are running.
-pub unsafe fn start_tone() -> bool {
+pub unsafe fn start(tone: bool) -> bool {
     let descriptor = &raw mut DESCRIPTOR as usize;
     let data = &raw mut TONE as usize;
     const WAVE: [i16; 16] = [
@@ -91,7 +168,11 @@ pub unsafe fn start_tone() -> bool {
             return false;
         }
         for (i, sample) in WAVE.into_iter().enumerate() {
-            let word = u32::from((sample * 2) as u16);
+            let word = if tone {
+                u32::from((sample * 2) as u16)
+            } else {
+                0
+            };
             write(data + DIRECT + 4 * i, word | (word << 16));
         }
         write(descriptor + DIRECT, (1 << 31) | (1 << 30) | (64 << 12) | 64);
@@ -112,7 +193,16 @@ pub unsafe fn start_tone() -> bool {
 }
 
 /// # Safety
-/// Same ownership as start_tone. Disable the amplifier first.
+/// Caller owns TX0. EOF address is latched after the descriptor's data leaves DMA.
+pub unsafe fn finished(slot: usize) -> bool {
+    unsafe {
+        (read(DMA + 0x30) & 8 != 0)
+            || ((read(DMA + 0xe0) & 8 != 0) && read(DMA + 0xe8) == descriptor_at(slot) as u32)
+    }
+}
+
+/// # Safety
+/// Same ownership as start. Disable the amplifier first.
 pub unsafe fn stop() {
     unsafe {
         write(I2S + 0x24, TX_CONF);
@@ -136,7 +226,7 @@ pub unsafe fn status() -> u32 {
 
 /// Inspect the actual output pads for activity. Bits 0..3 are data, WS, BCLK, MCLK.
 /// # Safety
-/// Same ownership as start_tone. Pins must have pad input enabled.
+/// Same ownership as start. Pins must have pad input enabled.
 pub unsafe fn pad_edges() -> u32 {
     let initial = unsafe { read(GPIO + 0x3c) };
     let mut changed = 0;

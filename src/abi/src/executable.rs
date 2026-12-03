@@ -1,7 +1,7 @@
 //! Vela syscall/startup ABI requirements carried by an ELF PT_NOTE.
 //! Major changes break compatibility. Minor changes only add compatible APIs.
 pub const MAJOR: u32 = 1;
-pub const MINOR: u32 = 0;
+pub const MINOR: u32 = 1;
 pub const NOTE_TYPE: u32 = 1;
 pub const NOTE_OWNER: &[u8] = b"VELA\0";
 /// Linux ELIBBAD. The executable requires an unsupported Vela ABI.

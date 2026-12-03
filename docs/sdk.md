@@ -12,8 +12,8 @@ Driver libraries stay behind that implementation dependency and are not re-expor
 New applications carry a `.note.vela` ELF note in a PT_NOTE program header,
 retained by the shared linker script under LTO and symbol stripping. The owner
 is `VELA` including its terminating NUL, type is 1, and the descriptor contains
-little-endian u32 major and required minor versions. Current Vela ABI is 1.0.
-The definition lives in `vela-abi::executable`.
+little-endian u32 major and required minor versions. Current Vela ABI is 1.1,
+which adds PCM playback. The definition lives in `vela-abi::executable`.
 
 The kernel accepts the same major and a required minor no greater than its own.
 Major changes break compatibility. Minor releases may add compatible APIs.
@@ -105,6 +105,7 @@ remain immutable above the initial user SP for the process lifetime.
 | `FileSystem::wait_mount(path, timeout_ticks)` | Wait for a successful stat at a unique service path. Probe immediately and sleep one tick between retries on missing paths or unavailable mounts. Each stat IPC uses the remaining budget (100 Hz). Zero allows one probe with a one-tick IPC timeout. Returns `Error::TimedOut` on expiry. |
 | `FileSystem::rename(src, dst)` | Rename a regular file in one directory. Both absolute paths together may use up to 94 bytes. An occupied destination is rejected. |
 | `FileSystem::replace(staged, installed)` | Both paths must name regular files in the same directory. Verify the staged contents before calling. Success moves the staged inode to the installed name. Two names already referring to the same inode are a no-op. The same IPC length bound as rename applies. |
+| `audio::play_pcm16(bytes)` | Play mono signed PCM16LE at 16 kHz through Tab5 and wait for drain. Requires ABI 1.1. A process has exclusive ownership while playing, and returns it on completion, error or exit. |
 | `memory::Memory::new(bytes)` | Owned zeroed PSRAM with safe slice access and release on Drop. Hardware backing rounds up to 64 KiB. No global allocator is installed. |
 | `process::Spawner::run(files, path, argument)` | Load an ELF, explicitly delegate VFS SEND and wait for the child. Requires a supplied spawn authority. |
 | `process::sleep_ticks(n)` | Sleep for n system ticks, 10 ms per tick. |

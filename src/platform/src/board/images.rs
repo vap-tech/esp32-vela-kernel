@@ -36,6 +36,7 @@ pub struct AssetStatus {
 #[repr(align(4))]
 struct AlignedChunk([u32; 1024]);
 
+#[unsafe(link_section = ".display_asset_scratch")]
 static mut READ_CHUNK: AlignedChunk = AlignedChunk([0; 1024]);
 static mut CACHED_ASSET_ADDR: u32 = 0;
 static mut CACHED_BASE: usize = 0;
@@ -219,8 +220,15 @@ unsafe fn provision_sd_from_flash() -> Result<(), u32> {
     Ok(())
 }
 
+/// # Safety
+/// Called once during boot, before any driver can access the asset scratch.
+pub unsafe fn init_scratch() {
+    // This NOLOAD buffer is outside the main BSS clear.
+    unsafe { (&raw mut READ_CHUNK).write(AlignedChunk([0; 1024])) };
+}
+
 /// Fetch one 32-bit RLE word at `cursor` within `asset` using the shared 4 KiB
-/// (`READ_CHUNK`, 8 × 512-byte sectors) microSD read buffer in BSS.
+/// (`READ_CHUNK`, 8 × 512-byte sectors) microSD read buffer in the display SRAM reservation.
 unsafe fn fetch_rle_word(
     asset: &'static Asset,
     cursor: usize,

@@ -94,6 +94,7 @@ impl Runtime {
             syscall::IRQ_ACK => self.sys_irq_ack(current, args),
             syscall::IRQ_BIND => self.sys_irq_bind(current, args),
             syscall::IRQ_UNBIND => self.sys_irq_unbind(current, args, switch),
+            syscall::AUDIO_STREAM => self.sys_audio_stream(current, args),
             syscall::AUDIO_PROBE => {
                 if self.sysd_pid != Some(self.processes.slot(current).id) {
                     Err(Errno::Eperm)

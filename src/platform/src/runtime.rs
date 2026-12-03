@@ -488,6 +488,8 @@ impl Runtime {
             self.fbcon_pid = None;
         }
         self.sentinel.release_wake_on_exit(reaped.pid);
+        // SAFETY: process reaping is serialized with audio syscall/tick access.
+        unsafe { self.audio.close_if_owner(reaped.pid) };
         if self.sd_export_owner == Some(reaped.pid) {
             self.stop_sd_export(false);
         }

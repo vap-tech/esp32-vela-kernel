@@ -146,6 +146,8 @@ extern "C" fn rust_main() -> ! {
     };
 
     // Keep room in SRAM for service stacks and DMA by placing init in PSRAM.
+    // SAFETY: userspace and the display asset reader have not started.
+    unsafe { board::images::init_scratch() };
     let (sysd, _, _) = runtime.load_elf(SYSD_ELF, false).expect("sysd ELF");
     let (init_proc, _, _) = runtime
         .load_elf_in(INIT_ELF, MemoryClass::Psram, false)

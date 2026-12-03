@@ -65,6 +65,26 @@ run /sd/bin/vela-render.elf /sd/bin/melody-43.mid
 
 The renderer accepts the generator's format 0 MIDI with one monophonic
 track and fixed tempo of 120 BPM. It synthesizes a triangle wave with short
-fades and writes mono PCM16 WAV at 16 kHz beside the MIDI. Export the SD and
-play the WAV on Linux with `pw-play` or another WAV player. Tab5 speaker
-output requires an I²S and ES8388 driver.
+fades and writes mono PCM16 WAV at 16 kHz beside the MIDI. Play the WAV on
+Linux with `pw-play` or through the Tab5 speaker as described below.
+
+## Play through the Tab5 speaker
+
+Build the player and copy it to `bin/` on the SD partition.
+
+```sh
+./scripts/build-app.sh examples/melody/Cargo.toml vela-play
+```
+
+From Vela, play a prepared WAV or generate and play a melody directly.
+
+```text
+run /sd/bin/vela-play.elf /sd/bin/melody-42.wav
+run /sd/bin/vela-play.elf model 42
+```
+
+WAV input must be mono PCM16LE at 16 kHz and at most 4 MiB. The player
+preloads the file into PSRAM. Model mode reads the weights, generates
+the melody and synthesizes PCM in memory. It does not create a MIDI or WAV
+file. Both paths use the same DMA ring and wait for playback to drain.
+`cat /sys/audio` reports the number of frames drained by the last stream.

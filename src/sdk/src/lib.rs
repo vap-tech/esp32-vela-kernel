@@ -1,6 +1,7 @@
 #![no_std]
 //! Small application API. All access comes from explicitly supplied capabilities.
 
+pub mod audio;
 pub mod fs;
 pub mod io;
 pub mod memory;

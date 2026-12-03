@@ -17,6 +17,13 @@ SECTIONS {
   _sdmmc_idma_chain = .; . += 16 * 256;
   . = ALIGN(64);
   _sdmmc_dma_buf = .; . += 32768;
+  /* AHB GDMA audio TX0. Bus addresses, CPU writes only via the direct alias. */
+  . = ALIGN(64);
+  _audio_pcm = .; . += 4 * 2048;
+  _audio_ring = .; . += 4 * 64;
+  /* Display asset scratch does not consume aligned userspace SRAM. */
+  . = ALIGN(64);
+  KEEP(*(.display_asset_scratch))
  } > DISPLAY
  .entry : ALIGN(16) {
   _entry_start = .;

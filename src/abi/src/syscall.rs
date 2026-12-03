@@ -256,12 +256,22 @@ pub const EXT4_SUPERVISE: u32 = 55;
 pub const SYSD_SUPERVISE: u32 = 56;
 /// sysd only: atomically retain (or forget for handle zero) a named SEND endpoint.
 pub const SYSD_SAVE_ENDPOINT: u32 = 57; // a0=handle, a1=key, a2=length
-/// sysd only: recover a fresh SEND handle and copy its zero-padded key to a1.
 pub const AUDIO_PROBE: u32 = 59; // sysd-only, a0 = AUDIO_*, returns probe status
 pub const AUDIO_STATUS: u32 = 0;
 pub const AUDIO_TONE: u32 = 1; // 256fs MCLK
 pub const AUDIO_CODEC_STATE: u32 = 3; // ratio, mute, power, amp pin config (bits 24-26)
 pub const AUDIO_SAMPLE_RATE: u32 = 4; // measured LRCLK in Hz
+/// Exclusive 16 kHz PCM16LE mono stream, owned by the calling process.
+/// PUSH takes a1=PCM bytes pointer, a2=byte length, a3=1 for final block.
+/// POLL returns 1 after draining the final block, 0 while pending.
+pub const AUDIO_STREAM: u32 = 60;
+pub const AUDIO_OPEN: u32 = 0;
+pub const AUDIO_PUSH: u32 = 1;
+pub const AUDIO_POLL: u32 = 2;
+pub const AUDIO_CLOSE: u32 = 3;
+pub const AUDIO_PCM_BYTES: usize = 1024;
+pub const AUDIO_STREAM_STATS: u32 = 5; // AUDIO_PROBE selector: last drained stream's frame count
+/// sysd only: recover a fresh SEND handle and copy its zero-padded key to a1.
 pub const SYSD_LOAD_ENDPOINT: u32 = 58; // a0=slot, zero result means empty
 pub const SYSD_RECOVERY_SLOTS: usize = 7;
 pub const SYSD_KEY_BYTES: usize = 32;

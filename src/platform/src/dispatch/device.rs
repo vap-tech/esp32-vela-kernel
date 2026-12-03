@@ -20,6 +20,27 @@ use crate::{
 };
 
 impl Runtime {
+    pub(super) fn sys_audio_stream(&mut self, current: ProcSlot, args: Args) -> Result<u32, Errno> {
+        let owner = self.processes.slot(current).id;
+        let now = self.scheduler.uptime().raw();
+        match args.a0 {
+            // SAFETY: dispatch owns the runtime lock and masks local IRQs.
+            syscall::AUDIO_OPEN => unsafe { self.audio.open(owner, now) },
+            syscall::AUDIO_CLOSE => unsafe { self.audio.close(owner) },
+            syscall::AUDIO_POLL => self.audio.poll(owner),
+            syscall::AUDIO_PUSH => {
+                let mut pcm = [0; syscall::AUDIO_PCM_BYTES];
+                let pcm = pcm.get_mut(..args.a2 as usize).ok_or(Errno::Einval)?;
+                if args.a3 > 1 {
+                    return Err(Errno::Einval);
+                }
+                copy_from_user(self.memory(), args.a1 as usize, pcm)?;
+                unsafe { self.audio.push(owner, pcm, args.a3 == 1, now) }
+            }
+            _ => Err(Errno::Einval),
+        }
+    }
+
     fn release_sd_export_buffer(&mut self) {
         if let Some(region) = self.sd_export_buffer.take() {
             let _ = self.display.set_psram_region_mapped(region, false);

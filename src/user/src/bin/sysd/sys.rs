@@ -34,8 +34,18 @@ pub fn read(rel: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) -> u8 {
             out.decimal((status >> 17) & 1);
             out.append(b" start_error=");
             out.decimal((status >> 18) & 1);
+            out.append(b" stream_timeout=");
+            out.decimal((status >> 19) & 1);
             out.append(b" lrclk_hz=");
             out.decimal(sys::call(abi::AUDIO_PROBE, abi::AUDIO_SAMPLE_RATE, 0, 0, 0));
+            out.append(b" drained_frames=");
+            out.decimal(sys::call(
+                abi::AUDIO_PROBE,
+                abi::AUDIO_STREAM_STATS,
+                0,
+                0,
+                0,
+            ));
             out.append(b" codec_state=");
             out.hex32(sys::call(abi::AUDIO_PROBE, abi::AUDIO_CODEC_STATE, 0, 0, 0));
             out.push(b'\n');
