@@ -32,6 +32,12 @@ pub fn read(rel: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) -> u8 {
             out.decimal((status >> 8) & 15);
             out.append(b" stop_error=");
             out.decimal((status >> 17) & 1);
+            out.append(b" start_error=");
+            out.decimal((status >> 18) & 1);
+            out.append(b" lrclk_hz=");
+            out.decimal(sys::call(abi::AUDIO_PROBE, abi::AUDIO_SAMPLE_RATE, 0, 0, 0));
+            out.append(b" codec_state=");
+            out.hex32(sys::call(abi::AUDIO_PROBE, abi::AUDIO_CODEC_STATE, 0, 0, 0));
             out.push(b'\n');
             fs_abi::STATUS_OK
         }
@@ -63,8 +69,13 @@ pub fn write(rel: &[u8], data: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) ->
             };
             freq_op(mode, caps.sentinel, out)
         }
-        b"audio" if text == b"tone" => {
-            let status = sys::call(abi::AUDIO_PROBE, abi::AUDIO_TONE, 0, 0, 0);
+        b"audio" if matches!(text, b"tone" | b"tone256") => {
+            let mode = if text == b"tone" {
+                abi::AUDIO_TONE
+            } else {
+                abi::AUDIO_TONE_256
+            };
+            let status = sys::call(abi::AUDIO_PROBE, mode, 0, 0, 0);
             if status == 0 {
                 fs_abi::STATUS_OK
             } else {
@@ -75,7 +86,7 @@ pub fn write(rel: &[u8], data: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) ->
             }
         }
         b"audio" => {
-            out.append(b"sys/audio: expected tone\n");
+            out.append(b"sys/audio: expected tone | tone256\n");
             fs_abi::STATUS_ERR
         }
         b"display" => write_display(text, caps.display, out),

@@ -259,7 +259,10 @@ pub const SYSD_SAVE_ENDPOINT: u32 = 57; // a0=handle, a1=key, a2=length
 /// sysd only: recover a fresh SEND handle and copy its zero-padded key to a1.
 pub const AUDIO_PROBE: u32 = 59; // sysd-only, a0 = AUDIO_*, returns probe status
 pub const AUDIO_STATUS: u32 = 0;
-pub const AUDIO_TONE: u32 = 1;
+pub const AUDIO_TONE: u32 = 1; // 128fs MCLK
+pub const AUDIO_TONE_256: u32 = 2;
+pub const AUDIO_CODEC_STATE: u32 = 3; // ratio, mute, power, amp pin config (bits 24-26)
+pub const AUDIO_SAMPLE_RATE: u32 = 4; // measured LRCLK in Hz
 pub const SYSD_LOAD_ENDPOINT: u32 = 58; // a0=slot, zero result means empty
 pub const SYSD_RECOVERY_SLOTS: usize = 7;
 pub const SYSD_KEY_BYTES: usize = 32;
