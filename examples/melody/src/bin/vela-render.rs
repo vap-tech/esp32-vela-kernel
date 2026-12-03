@@ -1,7 +1,7 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
-use vela_melody::synth::Score;
+use vela_melody::synth::{Preset, Score};
 
 #[cfg(target_os = "none")]
 vela_sdk::entry!(run);
@@ -9,9 +9,17 @@ vela_sdk::entry!(run);
 #[cfg(target_os = "none")]
 fn run(app: vela_sdk::App) -> vela_sdk::Result<()> {
     use vela_sdk::{Error, TextBuf, io, memory::Memory};
-    let path = app.argument().trim_ascii();
+    let argument = app.argument().trim_ascii();
+    let mut preset = Preset::default();
+    let mut path = argument;
+    if let Some(split) = argument.iter().position(|&b| b.is_ascii_whitespace()) {
+        if let Some(selected) = Preset::from_name(&argument[..split]) {
+            preset = selected;
+            path = argument[split..].trim_ascii_start();
+        }
+    }
     let Some(stem) = path.strip_suffix(b".mid") else {
-        io::ewrite(b"usage: run /sd/bin/vela-render.elf /sd/path.mid\n");
+        io::ewrite(b"usage: run /sd/bin/vela-render.elf [pluck|keys|triangle] /sd/path.mid\n");
         return Err(Error::InvalidArgument);
     };
     if stem.len() + 4 > 80 {
@@ -44,7 +52,9 @@ fn run(app: vela_sdk::App) -> vela_sdk::Result<()> {
         return Err(Error::InvalidArgument);
     };
     let mut audio = Memory::new(score.wav_len())?;
-    score.render_wav(audio.as_mut_slice()).ok_or(Error::Io)?;
+    score
+        .render_wav(audio.as_mut_slice(), preset)
+        .ok_or(Error::Io)?;
     let mut output = fs.create(out_path.as_slice())?;
     for chunk in audio.as_slice().chunks(64 * 1024) {
         if let Err(error) = output.write(chunk) {
@@ -59,12 +69,22 @@ fn run(app: vela_sdk::App) -> vela_sdk::Result<()> {
 #[cfg(not(target_os = "none"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [input, output] = &args[..] else {
-        return Err("usage: vela-render <input.mid> <output.wav>".into());
+    let (input, output, preset) = match &args[..] {
+        [input, output] => (input, output, Preset::default()),
+        [input, output, preset] => (
+            input,
+            output,
+            Preset::from_name(preset.as_bytes()).ok_or("unknown preset")?,
+        ),
+        _ => {
+            return Err("usage: vela-render <input.mid> <output.wav> [pluck|keys|triangle]".into());
+        }
     };
     let score = Score::parse(&std::fs::read(input)?).ok_or("expected a Vela Melody MIDI")?;
     let mut audio = vec![0; score.wav_len()];
-    score.render_wav(&mut audio).ok_or("invalid WAV buffer")?;
+    score
+        .render_wav(&mut audio, preset)
+        .ok_or("invalid WAV buffer")?;
     std::fs::write(output, audio)?;
     Ok(())
 }

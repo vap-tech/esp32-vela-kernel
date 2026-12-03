@@ -35,6 +35,8 @@ run /sd/bin/vela-play.elf /sd/bin/melody-42.wav
 
 The player uses ABI 1.1 and streams mono PCM16LE at 16 kHz over I²S to the
 ES8388 codec. Read `/sys/audio` to see how many frames the last stream drained.
+Generated melodies can use `pluck`, `keys` or `triangle` timbres. Try
+`run /sd/bin/vela-play.elf model 42 keys` for the additive keys preset.
 
 ## microSD storage
 

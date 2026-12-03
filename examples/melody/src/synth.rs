@@ -1,5 +1,26 @@
 //! Renderer for the fixed-tempo, monophonic MIDI emitted by Vela Melody.
 
+mod voice;
+
+#[derive(Clone, Copy, Default)]
+pub enum Preset {
+    #[default]
+    Pluck,
+    Keys,
+    Triangle,
+}
+
+impl Preset {
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"pluck" => Some(Self::Pluck),
+            b"keys" => Some(Self::Keys),
+            b"triangle" => Some(Self::Triangle),
+            _ => None,
+        }
+    }
+}
+
 const RATE: u32 = 16_000;
 const HEADER: usize = 44;
 const QUARTER_TICKS: u32 = 96;
@@ -11,6 +32,7 @@ struct Note {
     start: u32,
     end: u32,
     pitch: u8,
+    velocity: u8,
 }
 
 pub struct Score {
@@ -46,9 +68,11 @@ impl Score {
             track = &track[3..];
             match (kind, pitch, velocity) {
                 (0xff, 0x2f, 0) if track.is_empty() && active.is_none() => return Some(score),
-                (0x90, 0..=127, 1..=127) if active.is_none() => active = Some((time, pitch)),
+                (0x90, 0..=127, 1..=127) if active.is_none() => {
+                    active = Some((time, pitch, velocity))
+                }
                 (0x80, 0..=127, 0..=127) | (0x90, 0..=127, 0) => {
-                    let (start, expected) = active.take()?;
+                    let (start, expected, velocity) = active.take()?;
                     if pitch != expected || time <= start {
                         return None;
                     }
@@ -56,6 +80,7 @@ impl Score {
                         start,
                         end: time,
                         pitch,
+                        velocity,
                     };
                     score.count += 1;
                 }
@@ -72,7 +97,7 @@ impl Score {
         HEADER + self.pcm_len()
     }
 
-    pub fn render_wav(&self, out: &mut [u8]) -> Option<()> {
+    pub fn render_wav(&self, out: &mut [u8], preset: Preset) -> Option<()> {
         if out.len() != self.wav_len() {
             return None;
         }
@@ -87,10 +112,10 @@ impl Score {
         out[32..36].copy_from_slice(&[2, 0, 16, 0]); // Block size and bit depth.
         out[36..40].copy_from_slice(b"data");
         out[40..44].copy_from_slice(&data_len.to_le_bytes());
-        self.render_pcm(&mut out[HEADER..])
+        self.render_pcm(&mut out[HEADER..], preset)
     }
 
-    pub fn render_pcm(&self, out: &mut [u8]) -> Option<()> {
+    pub fn render_pcm(&self, out: &mut [u8], preset: Preset) -> Option<()> {
         if out.len() != self.pcm_len() {
             return None;
         }
@@ -99,18 +124,13 @@ impl Score {
         for note in &self.notes[..self.count] {
             let start = 2 * samples_at(note.start);
             let end = 2 * samples_at(note.end);
-            let step = phase_step(note.pitch);
-            let length = (end - start) / 2;
-            let mut phase = 0u32;
-            for (i, dst) in out[start..end].chunks_exact_mut(2).enumerate() {
-                let ramp = i.min(length - 1 - i).min(80) as i32;
-                // Fold the high phase bits into a triangle. Fade note edges over 5 ms.
-                let t = (phase >> 20) as i32;
-                let wave = if t < 2048 { t } else { 4095 - t };
-                let sample = ((wave - 1024) * ramp / 20) as i16;
-                dst.copy_from_slice(&sample.to_le_bytes());
-                phase = phase.wrapping_add(step);
-            }
+            voice::note(
+                preset,
+                &mut out[start..end],
+                phase_step(note.pitch),
+                note.start ^ u32::from(note.pitch),
+                note.velocity,
+            );
         }
         Some(())
     }
@@ -154,11 +174,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pluck_rings_and_decays_at_a4() {
+        let mut pcm = [0; 2 * 8000];
+        voice::note(Preset::Pluck, &mut pcm, phase_step(69), 69, 80);
+        let energy = |bytes: &[u8]| -> i64 {
+            bytes
+                .chunks_exact(2)
+                .map(|p| {
+                    let v = i64::from(i16::from_le_bytes([p[0], p[1]]));
+                    v * v
+                })
+                .sum()
+        };
+        let early = energy(&pcm[200..1200]);
+        let late = energy(&pcm[12_000..13_000]);
+        assert!(early > 1_000_000);
+        assert!(late < early / 2);
+        assert_eq!(&pcm[..2], &[0, 0]);
+        assert_eq!(&pcm[pcm.len() - 2..], &[0, 0]);
+    }
+
+    #[test]
     fn renders_note_after_rest_and_rejects_truncation() {
         let midi = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0c\x18\x90\x45\x50\x18\x80\x45\0\x18\xff\x2f\0";
         let score = Score::parse(midi).unwrap();
         let mut wav = [0; HEADER + 2 * 6000];
-        score.render_wav(&mut wav).unwrap();
+        score.render_wav(&mut wav, Preset::Triangle).unwrap();
         assert_eq!(&wav[..4], b"RIFF");
         assert!(wav[HEADER..HEADER + 4000].iter().all(|&b| b == 0));
         assert!(wav[HEADER + 4000..HEADER + 8000].iter().any(|&b| b != 0));

@@ -61,27 +61,41 @@ fn load(
 
 #[cfg(target_os = "none")]
 fn run(app: vela_sdk::App) -> vela_sdk::Result<()> {
-    use vela_melody::{Model, synth::Score};
+    use vela_melody::{
+        Model,
+        synth::{Preset, Score},
+    };
     use vela_sdk::{Error, audio, io, memory::Memory};
 
     let argument = app.argument().trim_ascii();
-    if let Some(seed) = argument.strip_prefix(b"model ") {
-        let seed = core::str::from_utf8(seed)
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
+    if let Some(options) = argument.strip_prefix(b"model ") {
+        let options = core::str::from_utf8(options).map_err(|_| Error::InvalidArgument)?;
+        let mut words = options.split_ascii_whitespace();
+        let seed = words
+            .next()
+            .and_then(|seed| seed.parse::<u32>().ok())
             .ok_or(Error::InvalidArgument)?;
+        let preset = match words.next() {
+            Some(name) => Preset::from_name(name.as_bytes()).ok_or(Error::InvalidArgument)?,
+            None => Preset::default(),
+        };
+        if words.next().is_some() {
+            return Err(Error::InvalidArgument);
+        }
         let model = load(app.files(), b"/sd/bin/melody.bin", vela_melody::MAX_MODEL)?;
         let model = Model::parse(model.as_slice()).ok_or(Error::InvalidArgument)?;
         let mut midi = [0; vela_melody::MAX_MIDI];
         let len = model.generate(seed, &mut midi);
         let score = Score::parse(&midi[..len]).ok_or(Error::InvalidArgument)?;
         let mut pcm = Memory::new(score.pcm_len())?;
-        score.render_pcm(pcm.as_mut_slice()).ok_or(Error::Io)?;
+        score
+            .render_pcm(pcm.as_mut_slice(), preset)
+            .ok_or(Error::Io)?;
         io::write(b"Playing melody from model\n")?;
         audio::play_pcm16(pcm.as_slice())?;
     } else {
         if !argument.ends_with(b".wav") {
-            io::ewrite(b"usage: run /sd/bin/vela-play.elf /sd/song.wav | model <seed>\n");
+            io::ewrite(b"usage: run /sd/bin/vela-play.elf /sd/song.wav | model <seed> [pluck|keys|triangle]\n");
             return Err(Error::InvalidArgument);
         }
         // Preload audio into PSRAM so SD latency cannot starve this player.

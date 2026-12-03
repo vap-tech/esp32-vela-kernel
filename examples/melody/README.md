@@ -64,9 +64,11 @@ run /sd/bin/vela-render.elf /sd/bin/melody-43.mid
 ```
 
 The renderer accepts the generator's format 0 MIDI with one monophonic
-track and fixed tempo of 120 BPM. It synthesizes a triangle wave with short
-fades and writes mono PCM16 WAV at 16 kHz beside the MIDI. Play the WAV on
-Linux with `pw-play` or through the Tab5 speaker as described below.
+track and fixed tempo of 120 BPM. It writes mono PCM16 WAV at 16 kHz beside
+the MIDI. To use a different preset, place its name before the input path
+on Vela, or after the output path on Linux. For example, on Vela run
+`run /sd/bin/vela-render.elf keys /sd/bin/melody-43.mid`.
+Play the WAV on Linux with `pw-play` or through the Tab5 speaker.
 
 ## Play through the Tab5 speaker
 
@@ -88,3 +90,22 @@ preloads the file into PSRAM. Model mode reads the weights, generates
 the melody and synthesizes PCM in memory. It does not create a MIDI or WAV
 file. Both paths use the same DMA ring and wait for playback to drain.
 `cat /sys/audio` reports the number of frames drained by the last stream.
+
+## Synth presets
+
+- `pluck` is the default. Karplus–Strong excites a short delay line with
+  noise. The low-pass feedback loop gives it the attack and decay of a
+  plucked string. The implementation uses fixed-point interpolation to
+  tune the delay. [Faust physical models](https://faustlibraries.grame.fr/libs/physmodels/).
+- `keys` layers a sine fundamental with two faster-decaying harmonics for
+  a soft electric-key texture. [DaisySP synthesis modules](https://github.com/daisyAudio/DaisySP/tree/master/Source/Synthesis).
+- `triangle` selects the original bright triangle oscillator.
+
+All presets apply short fades and MIDI velocity, and use one voice at a
+time. The Rust synthesizer is local and uses no instrument samples.
+
+```text
+run /sd/bin/vela-play.elf model 42 pluck
+run /sd/bin/vela-play.elf model 42 keys
+run /sd/bin/vela-play.elf model 42 triangle
+```
