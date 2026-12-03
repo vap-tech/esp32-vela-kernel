@@ -72,6 +72,38 @@ impl FileSystem {
         }
     }
 
+    /// Wait for a stat response from the given path. Use a unique mount path:
+    /// success identifies a reachable file or directory, not a particular process.
+    /// The budget is in 100 Hz uptime ticks. Zero allows one one-tick probe.
+    pub fn wait_mount(self, path: &[u8], timeout_ticks: u32) -> Result<()> {
+        validate_path(path)?;
+        let handle = self.handle()?;
+        let ticks = || vela_user::sys::call(vela_abi::syscall::TICKS, 0, 0, 0, 0);
+        let start = ticks();
+        let mut remaining = timeout_ticks.max(1);
+        let mut reply = Buffer::new();
+        loop {
+            let result = file::fs_stat_with_timeout(handle, path, &mut reply, remaining);
+            let elapsed = ticks().wrapping_sub(start);
+            match result {
+                Ok((_, wire::KIND_FILE | wire::KIND_DIR)) => return Ok(()),
+                Err(file::StatError::Status(wire::STATUS_NOENT)) => {}
+                Err(file::StatError::Status(wire::STATUS_ERR))
+                    if reply.as_slice().get(1..) == Some(wire::MOUNT_UNAVAILABLE) => {}
+                Err(file::StatError::TimedOut) => return Err(Error::TimedOut),
+                _ => return Err(Error::Io),
+            }
+            if elapsed >= timeout_ticks {
+                return Err(Error::TimedOut);
+            }
+            vela_user::sys::sleep_ticks(1);
+            remaining = timeout_ticks.saturating_sub(ticks().wrapping_sub(start));
+            if remaining == 0 {
+                return Err(Error::TimedOut);
+            }
+        }
+    }
+
     pub fn open(self, path: &[u8]) -> Result<File<'_>> {
         if self.metadata(path)?.is_directory {
             return Err(Error::IsDirectory);

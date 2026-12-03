@@ -175,11 +175,30 @@ pub fn fs_unmount(vfs_handle: u32, prefix: &[u8], response: &mut Buffer) -> Resu
 
 /// Query `(size, kind)` for `path` without printing diagnostics.
 pub fn fs_stat_raw(handle: u32, path: &[u8], response: &mut Buffer) -> Result<(u32, u8), u8> {
+    fs_stat_with_timeout(handle, path, response, 500).map_err(|error| match error {
+        StatError::Status(status) => status,
+        StatError::TimedOut => STATUS_ERR,
+    })
+}
+
+#[derive(Debug)]
+pub enum StatError {
+    Status(u8),
+    TimedOut,
+}
+
+/// Issue one stat RPC. A nonzero timeout bounds time spent waiting for its reply.
+pub fn fs_stat_with_timeout(
+    handle: u32,
+    path: &[u8],
+    response: &mut Buffer,
+    timeout: u32,
+) -> Result<(u32, u8), StatError> {
     response.clear();
     if path.is_empty() || path.len() > abi::IPC_BYTES - fs::STAT_HEADER || !path.starts_with(b"/") {
         response.push(STATUS_ERR);
         response.append(b"invalid file path\n");
-        return Err(STATUS_ERR);
+        return Err(StatError::Status(STATUS_ERR));
     }
     let mut request = Buffer::new();
     request.push(OP_STAT);
@@ -191,25 +210,28 @@ pub fn fs_stat_raw(handle: u32, path: &[u8], response: &mut Buffer) -> Result<(u
         request.len() as u32,
         response.mut_ptr() as u32,
         abi::IPC_BYTES as u32,
-        500,
+        timeout,
     )
     .0 as usize;
     if !(1..=abi::IPC_BYTES).contains(&count) {
         response.push(STATUS_ERR);
         response.append(b"file service unavailable\n");
-        return Err(STATUS_ERR);
+        if count == abi::ETIMEDOUT as usize {
+            return Err(StatError::TimedOut);
+        }
+        return Err(StatError::Status(STATUS_ERR));
     }
     response.set_len(count);
     let status = response.get(0);
     if status != STATUS_OK {
-        return Err(status);
+        return Err(StatError::Status(status));
     }
     let s = response.as_slice();
     if s.len() < fs::STAT_REPLY_BYTES {
         response.clear();
         response.push(STATUS_ERR);
         response.append(b"invalid stat reply\n");
-        return Err(STATUS_ERR);
+        return Err(StatError::Status(STATUS_ERR));
     }
     let size = u32::from_le_bytes([s[1], s[2], s[3], s[4]]);
     let kind = s[5];

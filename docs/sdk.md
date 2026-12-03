@@ -102,6 +102,7 @@ remain immutable above the initial user SP for the process lifetime.
 | `app.files().create(path)` | Create or truncate a file on a writable service. Parent directory must exist. |
 | `File::read`, `write`, `seek`, `position` | Sequential bulk reads/writes and a local absolute byte cursor. |
 | `FileSystem::metadata`, `create_dir`, `remove` | File size/type, directory creation, file or empty-directory removal. |
+| `FileSystem::wait_mount(path, timeout_ticks)` | Wait for a successful stat at a unique service path. Probe immediately and sleep one tick between retries on missing paths or unavailable mounts. Each stat IPC uses the remaining budget (100 Hz). Zero allows one probe with a one-tick IPC timeout. Returns `Error::TimedOut` on expiry. |
 | `FileSystem::rename(src, dst)` | Rename a regular file in one directory. Both absolute paths together may use up to 94 bytes. An occupied destination is rejected. |
 | `FileSystem::replace(staged, installed)` | Both paths must name regular files in the same directory. Verify the staged contents before calling. Success moves the staged inode to the installed name. Two names already referring to the same inode are a no-op. The same IPC length bound as rename applies. |
 | `memory::Memory::new(bytes)` | Owned zeroed PSRAM with safe slice access and release on Drop. Hardware backing rounds up to 64 KiB. No global allocator is installed. |

@@ -96,6 +96,8 @@ pub const fn bulk_read_operation(operation: u8) -> Option<u8> {
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_NOENT: u8 = 1;
 pub const STATUS_ERR: u8 = 2;
+/// Diagnostic accompanying STATUS_ERR when sysd cannot reach a mounted endpoint.
+pub const MOUNT_UNAVAILABLE: &[u8] = b"sysd: mount unavailable\n";
 
 /// Entry kinds returned by `OP_STAT`.
 pub const KIND_FILE: u8 = 1;

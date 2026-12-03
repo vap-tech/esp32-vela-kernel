@@ -357,7 +357,7 @@ pub fn forward_read_bulk(
     if !(1..=abi::IPC_BYTES).contains(&count) {
         response.clear();
         response.push(fs_abi::STATUS_ERR);
-        response.append(b"sysd: mount unavailable\n");
+        response.append(fs_abi::MOUNT_UNAVAILABLE);
         return !matches!(raw, abi::EBADF | abi::EPIPE);
     }
     response.set_len(count);
@@ -397,7 +397,7 @@ pub fn forward_write_bulk(
     if !(1..=abi::IPC_BYTES).contains(&count) {
         response.clear();
         response.push(fs_abi::STATUS_ERR);
-        response.append(b"sysd: mount unavailable\n");
+        response.append(fs_abi::MOUNT_UNAVAILABLE);
         return !matches!(raw, abi::EBADF | abi::EPIPE);
     }
     response.set_len(count);
@@ -419,7 +419,7 @@ pub fn forward_raw(endpoint: u32, request: &Buffer, timeout: u32, response: &mut
     if !(1..=abi::IPC_BYTES).contains(&count) {
         response.clear();
         response.push(fs_abi::STATUS_ERR);
-        response.append(b"sysd: mount unavailable\n");
+        response.append(fs_abi::MOUNT_UNAVAILABLE);
         return !matches!(raw, abi::EBADF | abi::EPIPE);
     }
     response.set_len(count);
