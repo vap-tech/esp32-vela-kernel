@@ -42,18 +42,17 @@ impl Audio {
             syscall::AUDIO_STATUS => Ok(self.last | if self.active() { 1 << 16 } else { 0 }),
             syscall::AUDIO_CODEC_STATE => Ok(self.codec_state),
             syscall::AUDIO_SAMPLE_RATE => Ok(self.sample_rate),
-            syscall::AUDIO_TONE | syscall::AUDIO_TONE_256 if self.active() => Err(Errno::Ebusy),
-            syscall::AUDIO_TONE | syscall::AUDIO_TONE_256 => unsafe {
+            syscall::AUDIO_TONE if self.active() => Err(Errno::Ebusy),
+            syscall::AUDIO_TONE => unsafe {
                 self.last = 0;
                 self.codec_state = 0;
                 self.sample_rate = 0;
-                let mclk_128 = command == syscall::AUDIO_TONE;
                 amplifier(false)?;
-                if !audio::start_tone(mclk_128) {
+                if !audio::start_tone() {
                     audio::stop();
                     return Err(Errno::Eio);
                 }
-                if let Err(error) = configure_codec(mclk_128) {
+                if let Err(error) = configure_codec() {
                     self.stop();
                     return Err(error);
                 }
@@ -148,7 +147,7 @@ unsafe fn codec(reg: u8, value: u8) -> Result<(), Errno> {
     Ok(())
 }
 
-unsafe fn configure_codec(mclk_128: bool) -> Result<(), Errno> {
+unsafe fn configure_codec() -> Result<(), Errno> {
     // Slave Philips I2S, 16-bit. ADC down. DAC attenuated by 6 dB
     // and both mixers routed to their analog outputs.
     for (reg, value) in [
@@ -164,7 +163,7 @@ unsafe fn configure_codec(mclk_128: bool) -> Result<(), Errno> {
         (7, 0x7c),
         (8, 0),
         (23, 0x18),
-        (24, if mclk_128 { 0 } else { 2 }),
+        (24, 2), // 256fs: confirmed audible on Tab5.
         (25, 0x24),
         (26, 12),
         (27, 12),

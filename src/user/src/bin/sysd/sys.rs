@@ -70,12 +70,7 @@ pub fn write(rel: &[u8], data: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) ->
             freq_op(mode, caps.sentinel, out)
         }
         b"audio" if matches!(text, b"tone" | b"tone256") => {
-            let mode = if text == b"tone" {
-                abi::AUDIO_TONE
-            } else {
-                abi::AUDIO_TONE_256
-            };
-            let status = sys::call(abi::AUDIO_PROBE, mode, 0, 0, 0);
+            let status = sys::call(abi::AUDIO_PROBE, abi::AUDIO_TONE, 0, 0, 0);
             if status == 0 {
                 fs_abi::STATUS_OK
             } else {
@@ -86,7 +81,7 @@ pub fn write(rel: &[u8], data: &[u8], caps: SysCaps, out: &mut TextBuf<2048>) ->
             }
         }
         b"audio" => {
-            out.append(b"sys/audio: expected tone | tone256\n");
+            out.append(b"sys/audio: expected tone\n");
             fs_abi::STATUS_ERR
         }
         b"display" => write_display(text, caps.display, out),

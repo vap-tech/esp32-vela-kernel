@@ -8,7 +8,8 @@ const DMA: usize = 0x5008_5000;
 const CLOCK: usize = 0x500e_6000;
 const GPIO: usize = 0x500e_0000;
 const DIRECT: usize = 0x4000_0000;
-const TX_CONF: u32 = (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 19) | (1 << 30);
+const TX_CONF: u32 =
+    (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 19) | (1 << 30) | (7 << 21);
 const DMA_CONF: u32 = (1 << 3) | (1 << 4) | (1 << 5);
 const PINS: [(usize, u32); 4] = [(26, 34), (29, 33), (27, 31), (30, 32)];
 
@@ -31,10 +32,7 @@ unsafe fn wait_mask(addr: usize, mask: u32, desired: u32) -> bool {
 /// # Safety
 /// Caller owns I2S1, GPIO26/27/29/30, AHB GDMA TX0, and DMA buffers under the runtime lock.
 /// Called with interrupts masked. Amplifier disabled until clocks are running.
-pub unsafe fn start_tone(mclk_128: bool) -> bool {
-    let bclk_div = if mclk_128 { 4 } else { 8 };
-    let tx_conf = TX_CONF | ((bclk_div - 1) << 21);
-    let (n, x, y) = if mclk_128 { (19, 1, 2) } else { (9, 3, 4) };
+pub unsafe fn start_tone() -> bool {
     let descriptor = &raw mut DESCRIPTOR as usize;
     let data = &raw mut TONE as usize;
     const WAVE: [i16; 16] = [
@@ -47,8 +45,8 @@ pub unsafe fn start_tone(mclk_128: bool) -> bool {
         modify(CLOCK + 0xc8, 0, 1 << 5);
         modify(CLOCK + 0xc8, 1 << 5, 0);
         modify(CLOCK + 0x54, 3 << 29, 1 << 28); // XTAL40
-        // Program a small divider first. The final divider is 19 + 17/32
-        // (2.048 MHz) or 9 + 49/64 (4.096 MHz), both giving 16 kHz LRCLK.
+        // Program a small divider first, then switch to 9 + 49/64 for
+        // 4.096 MHz MCLK (256fs at 16 kHz).
         modify(CLOCK + 0x58, 255, 2);
         modify(CLOCK + 0x5c, 1 << 9, 0);
         modify(CLOCK + 0x58, 511 << 17, 1 << 17);
@@ -56,12 +54,12 @@ pub unsafe fn start_tone(mclk_128: bool) -> bool {
         modify(CLOCK + 0x58, 511 << 8, 0);
         modify(CLOCK + 0x5c, 0, 1 << 9);
         modify(CLOCK + 0x5c, 511, 15);
-        modify(CLOCK + 0x58, 511 << 17, y << 17);
-        modify(CLOCK + 0x58, 511 << 8, x << 8);
-        modify(CLOCK + 0x58, 255, n);
+        modify(CLOCK + 0x58, 511 << 17, 4 << 17);
+        modify(CLOCK + 0x58, 511 << 8, 3 << 8);
+        modify(CLOCK + 0x58, 255, 9);
         modify(CLOCK + 0x5c, 0, 1 << 10);
-        write(I2S + 0x24, tx_conf | 3);
-        write(I2S + 0x24, tx_conf);
+        write(I2S + 0x24, TX_CONF | 3);
+        write(I2S + 0x24, TX_CONF);
         write(I2S + 0x2c, 15 | (15 << 14) | (15 << 19) | (15 << 27));
         write(I2S + 0x54, 3 | (1 << 16));
         for reg in [0x40, 0x5c, 0x68, 0x14] {
@@ -104,11 +102,11 @@ pub unsafe fn start_tone(mclk_128: bool) -> bool {
         write(I2S + 0x74, 1 << 31);
         write(I2S + 0x78, 1 << 31);
         write(DMA + 0xe0, 2);
-        write(I2S + 0x24, tx_conf | (1 << 8));
+        write(I2S + 0x24, TX_CONF | (1 << 8));
         if !wait_mask(I2S + 0x24, 1 << 8, 0) {
             return false;
         }
-        write(I2S + 0x24, tx_conf | 4);
+        write(I2S + 0x24, TX_CONF | 4);
         true
     }
 }
