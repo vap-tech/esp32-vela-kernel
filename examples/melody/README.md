@@ -47,3 +47,24 @@ Holdout coverage measures how often the observed transition is present in
 the trained table. Musical quality and novelty require separate evaluation.
 The model uses one preceding pitch as context, so it can learn local
 patterns and may repeat phrases without establishing a larger structure.
+
+## Render to playable WAV
+
+Build and copy the renderer to the same SD `bin/` directory.
+
+```sh
+./scripts/build-app.sh examples/melody/Cargo.toml vela-render
+```
+
+Generate and render a melody from the Vela shell.
+
+```text
+run /sd/bin/vela-melody.elf 43
+run /sd/bin/vela-render.elf /sd/bin/melody-43.mid
+```
+
+The renderer accepts the generator's format 0 MIDI with one monophonic
+track and fixed tempo of 120 BPM. It synthesizes a triangle wave with short
+fades and writes mono PCM16 WAV at 16 kHz beside the MIDI. Export the SD and
+play the WAV on Linux with `pw-play` or another WAV player. Tab5 speaker
+output requires an I²S and ES8388 driver.

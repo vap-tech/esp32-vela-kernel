@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod synth;
+
 const REST: u8 = 128;
 const START: usize = 129;
 const ROWS: usize = START + 1;

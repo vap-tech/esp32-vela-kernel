@@ -1,0 +1,157 @@
+//! Renderer for the fixed-tempo, monophonic MIDI emitted by Vela Melody.
+
+const RATE: u32 = 16_000;
+const HEADER: usize = 44;
+const QUARTER_TICKS: u32 = 96;
+const MAX_TICKS: u32 = 64 * 384;
+const MAX_NOTES: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct Note {
+    start: u32,
+    end: u32,
+    pitch: u8,
+}
+
+pub struct Score {
+    notes: [Note; MAX_NOTES],
+    count: usize,
+    ticks: u32,
+}
+
+impl Score {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if !bytes.starts_with(b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk") {
+            return None;
+        }
+        let length = u32::from_be_bytes(bytes.get(18..22)?.try_into().ok()?) as usize;
+        let mut track = bytes.get(22..)?;
+        if track.len() != length {
+            return None;
+        }
+
+        let mut score = Self {
+            notes: [Note::default(); MAX_NOTES],
+            count: 0,
+            ticks: 0,
+        };
+        let mut active = None;
+        loop {
+            let time = score.ticks.checked_add(delta(&mut track)?)?;
+            if time > MAX_TICKS {
+                return None;
+            }
+            score.ticks = time;
+            let [kind, pitch, velocity] = *track.first_chunk::<3>()?;
+            track = &track[3..];
+            match (kind, pitch, velocity) {
+                (0xff, 0x2f, 0) if track.is_empty() && active.is_none() => return Some(score),
+                (0x90, 0..=127, 1..=127) if active.is_none() => active = Some((time, pitch)),
+                (0x80, 0..=127, 0..=127) | (0x90, 0..=127, 0) => {
+                    let (start, expected) = active.take()?;
+                    if pitch != expected || time <= start {
+                        return None;
+                    }
+                    *score.notes.get_mut(score.count)? = Note {
+                        start,
+                        end: time,
+                        pitch,
+                    };
+                    score.count += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    pub fn wav_len(&self) -> usize {
+        HEADER + 2 * samples_at(self.ticks)
+    }
+
+    pub fn render_wav(&self, out: &mut [u8]) -> Option<()> {
+        if out.len() != self.wav_len() {
+            return None;
+        }
+        let data_len = (out.len() - HEADER) as u32;
+        out[..4].copy_from_slice(b"RIFF");
+        out[4..8].copy_from_slice(&(data_len + 36).to_le_bytes());
+        out[8..16].copy_from_slice(b"WAVEfmt ");
+        out[16..20].copy_from_slice(&16u32.to_le_bytes());
+        out[20..24].copy_from_slice(&[1, 0, 1, 0]); // PCM, mono.
+        out[24..28].copy_from_slice(&RATE.to_le_bytes());
+        out[28..32].copy_from_slice(&(RATE * 2).to_le_bytes());
+        out[32..36].copy_from_slice(&[2, 0, 16, 0]); // Block size and bit depth.
+        out[36..40].copy_from_slice(b"data");
+        out[40..44].copy_from_slice(&data_len.to_le_bytes());
+        out[HEADER..].fill(0);
+
+        for note in &self.notes[..self.count] {
+            let start = HEADER + 2 * samples_at(note.start);
+            let end = HEADER + 2 * samples_at(note.end);
+            let step = phase_step(note.pitch);
+            let length = (end - start) / 2;
+            let mut phase = 0u32;
+            for (i, dst) in out[start..end].chunks_exact_mut(2).enumerate() {
+                let ramp = i.min(length - 1 - i).min(80) as i32;
+                // Fold the high phase bits into a triangle. Fade note edges over 5 ms.
+                let t = (phase >> 20) as i32;
+                let wave = if t < 2048 { t } else { 4095 - t };
+                let sample = ((wave - 1024) * ramp / 20) as i16;
+                dst.copy_from_slice(&sample.to_le_bytes());
+                phase = phase.wrapping_add(step);
+            }
+        }
+        Some(())
+    }
+}
+
+fn delta(track: &mut &[u8]) -> Option<u32> {
+    let mut value = 0;
+    for _ in 0..4 {
+        let (&first, rest) = track.split_first()?;
+        *track = rest;
+        value = (value << 7) | u32::from(first & 0x7f);
+        if first & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn samples_at(ticks: u32) -> usize {
+    (ticks * (RATE / 2) / QUARTER_TICKS) as usize // 120 BPM.
+}
+
+fn phase_step(pitch: u8) -> u32 {
+    // C4..B4 frequencies rounded to millihertz, A4 = 440 Hz.
+    const FREQUENCY: [u32; 12] = [
+        261626, 277183, 293665, 311127, 329628, 349228, 369994, 391995, 415305, 440000, 466164,
+        493883,
+    ];
+    let octave = i32::from(pitch / 12) - 5;
+    let base =
+        ((u64::from(FREQUENCY[usize::from(pitch % 12)]) << 32) / u64::from(RATE * 1000)) as u32;
+    if octave < 0 {
+        base >> octave.unsigned_abs()
+    } else {
+        base << octave
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_note_after_rest_and_rejects_truncation() {
+        let midi = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0c\x18\x90\x45\x50\x18\x80\x45\0\x18\xff\x2f\0";
+        let score = Score::parse(midi).unwrap();
+        let mut wav = [0; HEADER + 2 * 6000];
+        score.render_wav(&mut wav).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert!(wav[HEADER..HEADER + 4000].iter().all(|&b| b == 0));
+        assert!(wav[HEADER + 4000..HEADER + 8000].iter().any(|&b| b != 0));
+        assert!(wav[HEADER + 8000..].iter().all(|&b| b == 0));
+        assert!(Score::parse(&midi[..midi.len() - 1]).is_none());
+    }
+}
