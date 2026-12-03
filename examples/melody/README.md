@@ -100,12 +100,17 @@ file. Both paths use the same DMA ring and wait for playback to drain.
 - `keys` layers a sine fundamental with two faster-decaying harmonics for
   a soft electric-key texture. [DaisySP synthesis modules](https://github.com/daisyAudio/DaisySP/tree/master/Source/Synthesis).
 - `triangle` selects the original bright triangle oscillator.
+- `duet` plays the melody on plucked strings and adds a quiet keys bass
+  part. A bass note starts on each active beat and takes its pitch class
+  from the melody. The two parts can overlap and share one mono PCM buffer.
 
-All presets apply short fades and MIDI velocity, and use one voice at a
-time. The Rust synthesizer is local and uses no instrument samples.
+All presets apply short fades and MIDI velocity. The generator still
+produces a monophonic MIDI. The bass part in `duet` is synthesized during
+playback or WAV rendering.
 
 ```text
 run /sd/bin/vela-play.elf model 42 pluck
 run /sd/bin/vela-play.elf model 42 keys
 run /sd/bin/vela-play.elf model 42 triangle
+run /sd/bin/vela-play.elf model 42 duet
 ```

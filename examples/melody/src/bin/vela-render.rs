@@ -19,7 +19,7 @@ fn run(app: vela_sdk::App) -> vela_sdk::Result<()> {
         }
     }
     let Some(stem) = path.strip_suffix(b".mid") else {
-        io::ewrite(b"usage: run /sd/bin/vela-render.elf [pluck|keys|triangle] /sd/path.mid\n");
+        io::ewrite(b"usage: run /sd/bin/vela-render.elf [pluck|keys|triangle|duet] /sd/path.mid\n");
         return Err(Error::InvalidArgument);
     };
     if stem.len() + 4 > 80 {
@@ -77,7 +77,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Preset::from_name(preset.as_bytes()).ok_or("unknown preset")?,
         ),
         _ => {
-            return Err("usage: vela-render <input.mid> <output.wav> [pluck|keys|triangle]".into());
+            return Err(
+                "usage: vela-render <input.mid> <output.wav> [pluck|keys|triangle|duet]".into(),
+            );
         }
     };
     let score = Score::parse(&std::fs::read(input)?).ok_or("expected a Vela Melody MIDI")?;

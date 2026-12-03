@@ -7,11 +7,11 @@ pub(super) fn note(preset: Preset, output: &mut [u8], step: u32, seed: u32, velo
         return;
     }
     match preset {
-        Preset::Pluck if step <= NYQUIST / 4 => pluck(output, step, seed, velocity),
-        Preset::Pluck | Preset::Keys => keys(output, step, velocity),
+        Preset::Pluck | Preset::Duet if step <= NYQUIST / 4 => pluck(output, step, seed, velocity),
+        Preset::Pluck | Preset::Duet | Preset::Keys => keys::<false>(output, step, velocity),
         Preset::Triangle => {
             let mut phase = 0u32;
-            write_note(output, 80, 80, velocity, |_| {
+            write_note::<false>(output, 80, 80, velocity, |_| {
                 let t = (phase >> 20) as i32;
                 phase = phase.wrapping_add(step);
                 (t.min(4095 - t) - 1024) * 4
@@ -20,7 +20,7 @@ pub(super) fn note(preset: Preset, output: &mut [u8], step: u32, seed: u32, velo
     }
 }
 
-fn write_note(
+fn write_note<const MIX: bool>(
     output: &mut [u8],
     attack: usize,
     release: usize,
@@ -32,7 +32,13 @@ fn write_note(
         let start = (i.min(attack) * 256 / attack) as i32;
         let end = ((count - 1 - i).min(release) * 256 / release) as i32;
         let gain = start.min(end) * i32::from(velocity);
-        let sample = (signal(i) * gain / (256 * 80)).clamp(-32768, 32767) as i16;
+        let signal = signal(i) * gain / (256 * 80);
+        let prior = if MIX {
+            i32::from(i16::from_le_bytes([dst[0], dst[1]]))
+        } else {
+            0
+        };
+        let sample = (signal + prior).clamp(-32768, 32767) as i16;
         dst.copy_from_slice(&sample.to_le_bytes());
     }
 }
@@ -60,7 +66,7 @@ fn pluck(output: &mut [u8], step: u32, mut seed: u32, velocity: u8) {
     }
     let mut pos = 0;
     let mut previous = i32::from(ring[length - 1]);
-    write_note(output, 48, 192, velocity, |_| {
+    write_note::<false>(output, 48, 192, velocity, |_| {
         let next = if pos + 1 == length { 0 } else { pos + 1 };
         let tap = (i32::from(ring[pos]) * (256 - mix) + i32::from(ring[next]) * mix) / 256;
         ring[pos] = ((tap + previous) * 1008 / 2048) as i16;
@@ -70,11 +76,15 @@ fn pluck(output: &mut [u8], step: u32, mut seed: u32, velocity: u8) {
     });
 }
 
-fn keys(output: &mut [u8], step: u32, velocity: u8) {
+pub(super) fn mix_keys(output: &mut [u8], step: u32, velocity: u8) {
+    keys::<true>(output, step, velocity);
+}
+
+fn keys<const MIX: bool>(output: &mut [u8], step: u32, velocity: u8) {
     let mut phase = 0u32;
     let second = step < NYQUIST / 2;
     let third = step < NYQUIST / 3;
-    write_note(output, 96, 240, velocity, |i| {
+    write_note::<MIX>(output, 96, 240, velocity, |i| {
         let mut sample = sine(phase) * 5 / 4;
         // Upper harmonics fade sooner than the fundamental.
         if second {

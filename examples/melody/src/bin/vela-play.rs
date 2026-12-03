@@ -95,7 +95,7 @@ fn run(app: vela_sdk::App) -> vela_sdk::Result<()> {
         audio::play_pcm16(pcm.as_slice())?;
     } else {
         if !argument.ends_with(b".wav") {
-            io::ewrite(b"usage: run /sd/bin/vela-play.elf /sd/song.wav | model <seed> [pluck|keys|triangle]\n");
+            io::ewrite(b"usage: run /sd/bin/vela-play.elf /sd/song.wav | model <seed> [pluck|keys|triangle|duet]\n");
             return Err(Error::InvalidArgument);
         }
         // Preload audio into PSRAM so SD latency cannot starve this player.

@@ -8,6 +8,7 @@ pub enum Preset {
     Pluck,
     Keys,
     Triangle,
+    Duet,
 }
 
 impl Preset {
@@ -16,6 +17,7 @@ impl Preset {
             b"pluck" => Some(Self::Pluck),
             b"keys" => Some(Self::Keys),
             b"triangle" => Some(Self::Triangle),
+            b"duet" => Some(Self::Duet),
             _ => None,
         }
     }
@@ -121,6 +123,7 @@ impl Score {
         }
         out.fill(0);
 
+        let duet = matches!(preset, Preset::Duet);
         for note in &self.notes[..self.count] {
             let start = 2 * samples_at(note.start);
             let end = 2 * samples_at(note.end);
@@ -129,10 +132,45 @@ impl Score {
                 &mut out[start..end],
                 phase_step(note.pitch),
                 note.start ^ u32::from(note.pitch),
-                note.velocity,
+                if duet {
+                    note.velocity - note.velocity / 4
+                } else {
+                    note.velocity
+                },
             );
         }
+        if duet {
+            self.add_bass(out);
+        }
         Some(())
+    }
+
+    fn add_bass(&self, out: &mut [u8]) {
+        let mut notes = self.notes[..self.count].iter().peekable();
+        for beat in (0..self.ticks).step_by(QUARTER_TICKS as usize) {
+            while notes.peek().is_some_and(|note| note.end <= beat) {
+                notes.next();
+            }
+            let Some(anchor) = notes.peek() else { break };
+            let beat_end = (beat + QUARTER_TICKS).min(self.ticks);
+            let start = beat.max(anchor.start);
+            if start >= beat_end {
+                continue;
+            }
+            let end = (start + QUARTER_TICKS * 3 / 4).min(beat_end);
+            // Keep the pitch class from the note sounding at this beat or
+            // the first note that enters during it. Fold it into the bass range.
+            let pitch = if anchor.pitch >= 48 {
+                36 + anchor.pitch % 12
+            } else {
+                anchor.pitch.saturating_sub(12)
+            };
+            voice::mix_keys(
+                &mut out[2 * samples_at(start)..2 * samples_at(end)],
+                phase_step(pitch),
+                32,
+            );
+        }
     }
 }
 
@@ -192,6 +230,25 @@ mod tests {
         assert!(late < early / 2);
         assert_eq!(&pcm[..2], &[0, 0]);
         assert_eq!(&pcm[pcm.len() - 2..], &[0, 0]);
+    }
+
+    #[test]
+    fn duet_adds_a_separate_bass_after_the_pickup() {
+        // First quarter silent, then a short A4. Bass continues beyond the
+        // melody note, but the original leading rest stays empty.
+        let midi = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0c\x60\x90\x45\x50\x18\x80\x45\0\x60\xff\x2f\0";
+        let score = Score::parse(midi).unwrap();
+        let mut duet = [0; 36_000];
+        let mut solo = [0; 36_000];
+        let len = score.pcm_len();
+        score.render_pcm(&mut duet[..len], Preset::Duet).unwrap();
+        score.render_pcm(&mut solo[..len], Preset::Pluck).unwrap();
+        let start = 2 * samples_at(96);
+        assert!(duet[..start].iter().all(|&b| b == 0));
+        let lead_end = 2 * samples_at(120);
+        let bass_end = 2 * samples_at(168);
+        assert!(solo[lead_end..bass_end].iter().all(|&b| b == 0));
+        assert!(duet[lead_end..bass_end].iter().any(|&b| b != 0));
     }
 
     #[test]
